@@ -5,11 +5,9 @@ Usage:
 """
 
 import argparse
-import io
 import json
 import sys
 import time
-import wave
 from pathlib import Path
 
 import requests
