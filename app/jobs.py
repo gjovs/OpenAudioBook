@@ -95,6 +95,7 @@ def public_job(job: dict, include_texts: bool = True) -> dict:
         "prosody_mode": job.get("prosody_mode"),
         "keep_warm": job.get("keep_warm"),
         "speech_speed": job.get("speech_speed", 1.0),
+        "num_steps": job.get("num_steps"),
         "use_sr": job.get("use_sr"),
         "format": job.get("format", "pdf"),
         "profile_name": job.get("profile_name"),
@@ -539,14 +540,56 @@ def _synthesize_with_omnivoice(job: dict) -> None:
     from .mastering import limit_peaks
 
     has_en_segments = any(s.get("needs_translation") for s in job["segments"])
-    warm_nmt = has_en_segments
-    if warm_nmt:
-        _set_stage(job, "starting_engine", "Carregando Riva Translate 4B UMA vez na GPU (modo quente, sem reload por trecho)...")
+    n_segments = len(job["segments"])
+
+    # Phase 1: translate the whole book with NMT ALONE on the GPU, then fully unload
+    # nemo-speech so Riva 4B and OmniVoice never share/page the 6 GB VRAM simultaneously.
+    if has_en_segments:
+        _set_stage(job, "starting_engine", "Fase 1/2 · Carregando Riva Translate 4B sozinho na GPU...")
         nmt_runtime.ensure_running()
         _ = nmt_runtime.translate("Hello, how are you?", src="en", dst="pt-BR")
+        tr_todo = sum(1 for s in job["segments"] if s.get("needs_translation"))
+        tr_done_n = 0
+        for idx, seg in enumerate(job["segments"]):
+            if job.get("cancel_requested"):
+                _mark_cancelled(job)
+                return
+            if not seg.get("needs_translation"):
+                seg["text_ptbr"] = seg["orig_text"]
+                continue
+            seg["status"] = "translating"
+            if tr_done_n % 2 == 0 or tr_done_n == tr_todo - 1:
+                _set_stage(job, "translating", f"Fase 1/2 · Traduzindo {tr_done_n + 1}/{tr_todo} (Riva 4B sozinho na VRAM, sem TTS disputando)...")
+                _save_manifest(job)
+            tr_t0 = time.perf_counter()
+            seg["text_ptbr"] = nmt_runtime.translate(seg["orig_text"], src="en", dst="pt-BR")
+            job["translation_s"] = job.get("translation_s", 0.0) + (time.perf_counter() - tr_t0)
+            seg["status"] = "translated"
+            tr_done_n += 1
+            if tr_done_n % 10 == 0:
+                _save_manifest(job)
+        for seg in job["segments"]:
+            if not seg.get("text_ptbr"):
+                seg["text_ptbr"] = seg["orig_text"]
+        _save_manifest(job)
+        if job.get("cancel_requested"):
+            _mark_cancelled(job)
+            return
 
-    # Pre-warm TTS model once with a tiny phrase so segment 1 is already at full speed
-    _set_stage(job, "starting_engine", "Aquecendo motor de voz OmniVoice na GPU (aquecimento único por livro)...")
+        _set_stage(job, "freeing_vram", "Fase 1/2 concluída · descarregando Riva NMT da GPU para liberar toda a VRAM para a voz...")
+        try:
+            nmt_runtime.stop()
+        except Exception:
+            pass
+        time.sleep(2.0)
+        _save_manifest(job)
+
+    for seg in job["segments"]:
+        if not seg.get("text_ptbr"):
+            seg["text_ptbr"] = seg["orig_text"]
+
+    # Phase 2: warm TTS alone on the GPU and synthesize with translation already done.
+    _set_stage(job, "starting_engine", "Fase 2/2 · Aquecendo motor de voz OmniVoice sozinho na VRAM (aquecimento único por livro)...")
     warm_wav = jdir / "warmup_voice.wav"
     fluid_runtime.synthesize_omnivoice(
         "Olá.", warm_wav,
@@ -557,31 +600,15 @@ def _synthesize_with_omnivoice(job: dict) -> None:
     warm_wav.unlink(missing_ok=True)
     _save_manifest(job)
 
-    n_segments = len(job["segments"])
     for idx, seg in enumerate(job["segments"]):
         if job.get("cancel_requested"):
             _mark_cancelled(job)
             return
 
-        if seg.get("needs_translation"):
-            seg["status"] = "translating"
-            _set_stage(job, "translating", f"Traduzindo {idx + 1}/{n_segments} (Riva 4B quente na GPU · sem reload)...")
-            _save_manifest(job)
-            tr_t0 = time.perf_counter()
-            seg["text_ptbr"] = nmt_runtime.translate(seg["orig_text"], src="en", dst="pt-BR")
-            job["translation_s"] = job.get("translation_s", 0.0) + (time.perf_counter() - tr_t0)
-            seg["status"] = "translated"
-            _save_manifest(job)
-            if job.get("cancel_requested"):
-                _mark_cancelled(job)
-                return
-        else:
-            seg["text_ptbr"] = seg["orig_text"]
-
         if not seg.get("text_ptbr"):
             seg["text_ptbr"] = seg["orig_text"]
         seg["status"] = "synthesizing"
-        _set_stage(job, "synthesizing", f"Sintetizando {idx + 1}/{n_segments} · {kind_label} ({steps} passos)...")
+        _set_stage(job, "synthesizing", f"Fase 2/2 · Sintetizando {idx + 1}/{n_segments} · {kind_label} ({steps} passos · NMT fora da VRAM)...")
         _save_manifest(job)
 
         text = seg["text_ptbr"]
@@ -589,7 +616,7 @@ def _synthesize_with_omnivoice(job: dict) -> None:
         native_sr = 24000
         seg_breaths = 0
 
-        phrases = [] if kind != "clone" or seg.get("is_heading") or prosody_mode == "off" else split_into_phrases(text, max_words=48)
+        phrases = [] if kind != "clone" or seg.get("is_heading") else split_into_phrases(text, max_words=32)
         seg_seed = 42 + seg["index"] if kind == "clone" else 7
         spoken_s = 0.0
         if len(phrases) <= 1:

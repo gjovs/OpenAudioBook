@@ -8,7 +8,7 @@ import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -245,7 +245,7 @@ def delete_voice_profile_endpoint(profile_id: str):
 
 
 @app.post("/api/voice-profiles/{profile_id}/preview")
-def generate_profile_preview(profile_id: str, speed: float = 1.0, refresh: bool = False):
+def generate_profile_preview(profile_id: str, speed: float = 1.0, refresh: bool = False, instruct_override: str | None = None):
     profile = get_profile(profile_id)
     if not profile:
         raise HTTPException(status_code=404, detail="Perfil de voz não encontrado.")
@@ -258,6 +258,13 @@ def generate_profile_preview(profile_id: str, speed: float = 1.0, refresh: bool 
     ref_wav = profile.get("ref_wav") or ""
     ref_text = profile.get("ref_text", "") if kind == "clone" else ""
     instruct = (profile.get("instruct") or "") if kind == "design" else ""
+    if kind == "design" and instruct_override is not None and instruct_override.strip():
+        from .voice_profiles import validate_instruct
+        try:
+            validate_instruct(instruct_override)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve)) from ve
+        instruct = instruct_override.strip()
     ref_mtime = Path(ref_wav).stat().st_mtime if ref_wav and Path(ref_wav).is_file() else 0
     raw_key = f"{profile['id']}|{kind}|{instruct}|{ref_wav}|{ref_mtime}|{ref_text}|{round(speed, 3)}"
     digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:12]
@@ -322,6 +329,54 @@ def get_profile_preview_wav(name: str):
     if not wav_path.is_file():
         raise HTTPException(status_code=404, detail="Amostra não encontrada (gere novamente).")
     return FileResponse(str(wav_path), media_type="audio/wav")
+
+
+FREEZE_ANCHOR_TEXT = (
+    "Naquela manhã tranquila, a cidade acordou devagar sob um céu azul e limpo, "
+    "enquanto uma brisa suave passava pelas árvores da praça central."
+)
+
+
+@app.post("/api/voice-profiles/freeze-design")
+def freeze_design_profile(payload: dict = Body(...)):
+    from .voice_profiles import validate_instruct
+    if jobs.is_any_job_running():
+        raise HTTPException(status_code=409, detail="Há um audiobook em geração na GPU. Aguarde terminar ou cancele antes de congelar uma voz.")
+
+    instruct = str(payload.get("instruct") or "").strip()
+    if not instruct:
+        raise HTTPException(status_code=400, detail="Informe os atributos instruct (ex.: female, young adult, moderate pitch).")
+    try:
+        validate_instruct(instruct)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve)) from ve
+
+    speed = float(payload.get("speed") or 1.0)
+    if not (0.7 <= speed <= 1.5):
+        raise HTTPException(status_code=400, detail="speed deve estar entre 0.7 e 1.5.")
+    seed = int(payload.get("seed", 7))
+
+    tmp_dir = config.DATA_DIR / "freeze_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tag = hashlib.sha256(f"{instruct}|{speed}|{seed}|{time.time()}".encode("utf-8")).hexdigest()[:10]
+    raw_wav = tmp_dir / f"design_{tag}.wav"
+    try:
+        fluid_runtime.synthesize_omnivoice(
+            FREEZE_ANCHOR_TEXT, raw_wav,
+            kind="design", instruct=instruct, steps=32, seed=seed, speed=speed,
+        )
+        name = str(payload.get("name") or "").strip() or f"Voz Fixa ({instruct[:22]})"
+        prof = create_custom_clone_profile(
+            name, raw_wav.read_bytes(), ".wav",
+            description=f"Voz sintética do Voice Design ({instruct}) congelada e fixada por referência de clonagem.",
+        )
+        return JSONResponse(public_profile(prof), status_code=201)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Falha ao congelar voz do Voice Design: {e}") from e
+    finally:
+        raw_wav.unlink(missing_ok=True)
 
 
 @app.get("/api/voice-profiles/{profile_id}/ref-audio")

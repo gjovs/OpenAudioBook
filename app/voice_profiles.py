@@ -44,6 +44,10 @@ def _builtin_profiles() -> list[dict]:
     ref1_txt = config.PROJECT_ROOT / "refs" / "fem_br_natural_1.txt"
     ref2 = config.PROJECT_ROOT / "refs" / "fem_br_natural_2.wav"
     ref2_txt = config.PROJECT_ROOT / "refs" / "fem_br_natural_2.txt"
+    pub1 = config.PROJECT_ROOT / "refs" / "public_clara_livros.wav"
+    pub1_txt = config.PROJECT_ROOT / "refs" / "public_clara_livros.txt"
+    pub3 = config.PROJECT_ROOT / "refs" / "public_lucia_clara.wav"
+    pub3_txt = config.PROJECT_ROOT / "refs" / "public_lucia_clara.txt"
     return [
         {
             "id": "sofia_natural",
@@ -63,6 +67,26 @@ def _builtin_profiles() -> list[dict]:
             "description": "Segundo ponto de referência real da mesma falante brasileira (entonação narrativa alternativa).",
             "ref_wav": str(ref2),
             "ref_text": ref2_txt.read_text(encoding="utf-8").strip() if ref2_txt.is_file() else "",
+            "instruct": "",
+        },
+        {
+            "id": "clara_livros",
+            "name": "Clara Livros (audiolivro BR)",
+            "kind": "clone",
+            "builtin": True,
+            "description": "Narradora feminina de audiolivro (fábulas/prosa literária). Referência pública LibriVox/MLS CC BY 4.0, transcrita com Parakeet. Ritmo de narração calmo e constante.",
+            "ref_wav": str(pub1),
+            "ref_text": pub1_txt.read_text(encoding="utf-8").strip() if pub1_txt.is_file() else "",
+            "instruct": "",
+        },
+        {
+            "id": "lucia_clara",
+            "name": "Lúcia Clara (jovem BR)",
+            "kind": "clone",
+            "builtin": True,
+            "description": "Voz feminina jovem e articulada. Referência pública Google FLEURS pt-BR (CC BY 4.0) com 0% de divergência no Parakeet ASR e pitch claro (~226 Hz).",
+            "ref_wav": str(pub3),
+            "ref_text": pub3_txt.read_text(encoding="utf-8").strip() if pub3_txt.is_file() else "",
             "instruct": "",
         },
         {
@@ -163,7 +187,7 @@ def all_clone_presets_for_server() -> dict[str, dict]:
     return presets
 
 
-def create_custom_clone_profile(name: str, audio_bytes: bytes, ext: str = ".wav") -> dict:
+def create_custom_clone_profile(name: str, audio_bytes: bytes, ext: str = ".wav", description: str | None = None) -> dict:
     name = (name or "").strip()
     if len(name) < 2:
         raise ValueError("Dê um nome com pelo menos 2 caracteres para o perfil.")
@@ -196,7 +220,7 @@ def create_custom_clone_profile(name: str, audio_bytes: bytes, ext: str = ".wav"
         "name": name[:60],
         "kind": "clone",
         "builtin": False,
-        "description": "Perfil personalizado criado por você (clonagem com transcrição Parakeet ASR).",
+        "description": description or "Perfil personalizado criado por você (clonagem com transcrição Parakeet ASR).",
         "ref_wav": str(final_wav),
         "ref_text": exact_txt,
         "instruct": "",

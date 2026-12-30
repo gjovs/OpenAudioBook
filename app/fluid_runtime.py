@@ -39,6 +39,16 @@ class FluidVoiceRuntime:
         self.log_path = config.DATA_DIR / "audiocpp_serve.log"
         self.cfg_path = config.DATA_DIR / "audiocpp_fluid_config.json"
 
+    def _loaded_preset_names(self) -> set[str]:
+        try:
+            cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+            for m in cfg.get("models", []):
+                if m.get("id") == "omnivoice":
+                    return set((m.get("voice_presets") or {}).keys())
+        except Exception:
+            pass
+        return set()
+
     def _server_alive(self) -> bool:
         try:
             r = self.session.get(f"{self.base_url}/health", timeout=(0.25, 0.5))
@@ -129,7 +139,7 @@ class FluidVoiceRuntime:
         options = {"language": "pt", "num_inference_steps": int(steps), "seed": int(seed), "speed": float(speed)}
         payload = {"model": "omnivoice", "input": text, "options": options}
         if kind == "clone":
-            if preset_name:
+            if preset_name and preset_name in self._loaded_preset_names():
                 payload["voice"] = preset_name
             elif ref_wav:
                 payload["voice_ref"] = str(Path(ref_wav).resolve()).replace("\\", "/")

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OpenAudioBook · Neural PDF/EPUB to pt-BR Voice</title>
-  <link rel="stylesheet" href="/static/style.css?v=10" />
+  <link rel="stylesheet" href="/static/style.css?v=12" />
 </head>
 <body>
   <canvas id="neural-canvas" aria-hidden="true"></canvas>
@@ -84,8 +84,10 @@
         </div>
 
         <div class="page-range-box" id="page-range-box" hidden>
-          <label>Da <span id="range-unit-from">página</span> <input type="number" id="start-page" min="1" placeholder="1" /></label>
-          <label>Até a <span id="range-unit-to">página</span> <input type="number" id="end-page" min="1" placeholder="fim" /></label>
+          <div class="pr-inputs">
+            <label>Da <span id="range-unit-from">página</span> <input type="number" id="start-page" min="1" placeholder="1" /></label>
+            <label>Até a <span id="range-unit-to">página</span> <input type="number" id="end-page" min="1" placeholder="fim" /></label>
+          </div>
           <span class="hint" id="range-hint">Opcional — deixe vazio para o livro inteiro</span>
           <label class="sr-check fm-check">
             <input type="checkbox" id="skip-front-matter" checked />
@@ -115,19 +117,30 @@
         </div>
 
         <div class="control-group omni-options" id="omni-options">
-          <div class="group-label">Perfis de voz (clonagem BR / descrição / automática)</div>
+          <div class="group-label">Perfil de voz</div>
           <select id="omni-profile-select" class="profile-select"></select>
           <p class="profile-desc" id="profile-desc">Carregando perfis...</p>
           <div class="mode-warning" id="mode-warning" hidden></div>
 
           <label class="field" id="profile-instruct-box" hidden>
-            <span>Atributos Voice Design (instruct — clique nas tags para montar)</span>
+            <span>Atributos Voice Design (instruct — ou clique nas tags abaixo)</span>
             <input type="text" id="profile-instruct" value="" />
           </label>
           <div id="instruct-chips-box" class="tag-chips-box" hidden>
             <div id="instruct-chips"></div>
-            <small class="chips-hint">1 valor por categoria (gênero, idade, pitch são mutuamente exclusivos). Sotaque brasileiro mais estável vem da clonagem com referência BR.</small>
+            <small class="chips-hint">1 valor por categoria (gênero, idade, pitch são exclusivos entre si). No Voice Design a voz varia por trecho — clique em Congelar abaixo para transformá-la em clonagem fixa.</small>
           </div>
+
+          <div class="freeze-box" id="design-freeze-box" hidden>
+            <div class="freeze-title">Deixar esta voz fixa do 1º ao último capítulo?</div>
+            <p class="freeze-desc">Sintetizamos uma referência única com este <code>instruct</code>, transcrevemos com Parakeet ASR e salvamos como um perfil de <b>Clonagem fixa</b> (timbrada por áudio, sem sortear voz nova por trecho).</p>
+            <div class="freeze-row">
+              <input type="text" id="freeze-profile-name" placeholder="Nome da nova voz fixa (ex.: Minha Narradora)" />
+              <button type="button" class="btn btn-mini freeze-btn" id="freeze-design-btn">Congelar em Clone fixo</button>
+            </div>
+            <div class="preview-status" id="freeze-status"></div>
+          </div>
+
           <details class="ref-transcript" id="profile-ref-box" hidden>
             <summary>Ver transcrição exata da referência (reference_text)</summary>
             <p id="profile-ref-text"></p>
@@ -139,11 +152,19 @@
               <button type="button" class="btn btn-mini btn-ghost" id="refresh-preview-btn" title="Gerar amostra nova sem usar cache" hidden>↻</button>
               <a class="ref-audio-link" id="ref-audio-link" target="_blank" rel="noopener" hidden>ouvir referência original</a>
             </div>
-            <div class="preview-status" id="preview-status">Ouça uma frase nova narrada em pt-BR com este perfil (compara timbre e sotaque sem gastar créditos de livro).</div>
+            <div class="pspeed-row">
+              <span class="pspeed-label">Comparar ritmo na amostra:</span>
+              <button type="button" class="pspeed-chip" data-speed="0.85">0,85×</button>
+              <button type="button" class="pspeed-chip" data-speed="0.95">0,95×</button>
+              <button type="button" class="pspeed-chip active" data-speed="1.0">1,00×</button>
+              <button type="button" class="pspeed-chip" data-speed="1.08">1,08×</button>
+              <button type="button" class="pspeed-chip" data-speed="1.18">1,18×</button>
+            </div>
+            <div class="preview-status" id="preview-status">Ouça uma frase nova em pt-BR com este perfil. Clique em um ritmo acima para comparar velocidades com a mesma voz.</div>
             <audio id="profile-preview-audio" class="profile-preview-audio" controls preload="none" hidden></audio>
           </div>
 
-          <div class="profile-actions-row">
+          <div class="profile-actions-row" id="profile-actions-row">
             <button type="button" class="btn btn-mini danger-mini" id="delete-profile-btn" hidden>Excluir meu perfil</button>
           </div>
 
@@ -158,7 +179,18 @@
             </div>
           </details>
 
-          <div class="field-row" style="margin-top: 12px;">
+          <div class="sub-divider-label">Ritmo, duração e acabamento</div>
+          <div class="field-row" style="margin-top: 8px;">
+            <label class="field">
+              <span>Velocidade da fala (speed)</span>
+              <select id="speech-speed">
+                <option value="0.85">0,85× — mais calma e pausada</option>
+                <option value="0.95">0,95× — levemente mais lenta</option>
+                <option value="1.0" selected>1,00× — natural (padrão)</option>
+                <option value="1.08">1,08× — ágil</option>
+                <option value="1.18">1,18× — rápida e dinâmica</option>
+              </select>
+            </label>
             <label class="field">
               <span>Respiros e pausas naturais</span>
               <select id="prosody-mode">
@@ -167,31 +199,21 @@
                 <option value="off">Desligado (sem extras)</option>
               </select>
             </label>
-            <label class="field">
-              <span>Passos de difusão</span>
-              <select id="omni-steps">
-                <option value="16" selected>16 (~7× RT)</option>
-                <option value="32">32 (qualidade extra)</option>
-              </select>
-            </label>
           </div>
 
           <div class="field-row" style="margin-top: 10px;">
             <label class="field">
-              <span>Frequência de saída do WAV (mín. 44,1 kHz)</span>
-              <select id="sample-rate">
-                <option value="44100" selected>44,1 kHz (padrão CD)</option>
-                <option value="48000">48 kHz</option>
+              <span>Passos de difusão</span>
+              <select id="omni-steps">
+                <option value="16" selected>16 (~7× RT)</option>
+                <option value="32">32 (extra lento: ~3–4× mais lento que 16)</option>
               </select>
             </label>
             <label class="field">
-              <span>Velocidade da fala falada (speed)</span>
-              <select id="speech-speed">
-                <option value="0.85">0,85× — mais calma e pausada</option>
-                <option value="0.95">0,95× — levemente mais lenta</option>
-                <option value="1.0" selected>1,00× — natural (padrão)</option>
-                <option value="1.08">1,08× — ágil</option>
-                <option value="1.18">1,18× — rápida e dinâmica</option>
+              <span>Frequência WAV (mín. 44,1 kHz)</span>
+              <select id="sample-rate">
+                <option value="44100" selected>44,1 kHz (padrão CD)</option>
+                <option value="48000">48 kHz</option>
               </select>
             </label>
           </div>
@@ -249,9 +271,9 @@
           </div>
         </div>
 
-        <label class="sr-check" style="margin-top:16px;">
+        <label class="sr-check" style="margin-top:14px;">
           <input type="checkbox" id="keep-warm" />
-          <span>Manter modelos quentes na GPU após terminar (desmarque para liberar VRAM automaticamente ao fim)</span>
+          <span>Manter modelos quentes na GPU ao terminar (desmarque para liberar VRAM automaticamente)</span>
         </label>
         <div class="cta-row">
           <button type="button" class="btn btn-primary" id="start-btn" disabled>
@@ -340,6 +362,10 @@
             <span class="m-label" id="m-toks-label">Últ. trecho</span>
             <strong class="m-value" id="m-toks">--</strong>
           </div>
+          <div class="metric-card eta-card">
+            <span class="m-label">ETA (restante)</span>
+            <strong class="m-value eta-value" id="m-eta">--</strong>
+          </div>
         </div>
 
         <div class="segments-toolbar">
@@ -388,6 +414,6 @@
     </footer>
   </div>
 
-  <script src="/static/app.js?v=10"></script>
+  <script src="/static/app.js?v=12"></script>
 </body>
 </html>

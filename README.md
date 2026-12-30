@@ -184,7 +184,10 @@ Antes usávamos tradução por mini-lotes via CLI descartável, pagando ~5 s de 
 - Servidor **NMT-only persistente** do NeMo (`nemo-speech serve --nmt-model ...` — sem carregar Magpie TTS, o que economiza ~1 GB de VRAM) com contexto contido `n_ctx=768` e `max_new_tokens=384`.
 - Servidor persistente **`audiocpp_server`** para OmniVoice (`lazy_load: true`, `max_loaded_models: 1`).
 - Antes do loop do livro, o backend faz **um único pré-aquecimento** de tradução e de síntese (incluindo captura/construção de grafos e carregamento do modelo de voz na VRAM) — assim o **primeiro segmento do livro já roda na velocidade máxima**, não no preço de cold load.
-- O loop processa **segmento a segmento intercalado**: traduz 1 segmento no tradutor quente (~0,7–1,4 s) → sintetiza no OmniVoice quente → grava WAV pronto e atualiza o manifest **imediatamente** → vai para o próximo.
+- O loop padrão agora roda em **2 fases com VRAM exclusiva (sem Riva 4B e OmniVoice disputando os mesmos 6 GB)**:
+  1. **Fase 1 (tradução):** carrega só o Riva Translate 4B (`nemo-speech`) na GPU e traduz **todos os segmentos EN** de uma vez (~0,7–1,5 s/trecho, sem TTS na VRAM). Salva `text_ptbr` no manifest periodicamente e atualiza o contador `Traduzidos` ao vivo.
+  2. **Descarga do NMT:** chama `nmt_runtime.stop()` para encerrar o processo do tradutor e devolver a VRAM antes de carregar a voz (mesmo com `keep_warm` marcado — `keep_warm` vale só para o TTS após o livro terminar).
+  3. **Fase 2 (síntese):** carrega o OmniVoice **sozinho na VRAM**, faz um aquecimento único e sintetiza todos os trechos já traduzidos. Frases de clonagem são fatiadas em até **32 palavras** **mesmo com `prosody` em `off`** (o modo `off` só remove respiros/pausas extras na montagem; não sintetiza mais parágrafos de 60–80 palavras num único passo). O manifest e os WAVs de cada segmento são gravados imediatamente para escuta em streaming.
 
 Medido em teste isolado com GPU limpa (8 segmentos EN → PT-BR):
 - **Tempo médio de tradução por trecho traduzido: 0,73 s** (zero reloads!).
@@ -255,7 +258,7 @@ Testamos também o **Qwen3-TTS 0.6B Base Q8_0** via `audio.cpp` na RTX 2060:
 ### Pré-requisitos
 
 - **Windows 10/11 (64-bit)** e **driver NVIDIA atualizado** (`nvidia-smi` acessível).
-- **GPU NVIDIA com ~6 GB de VRAM ou mais** (testado em RTX 2060 6 GB Turing sm_75 — o caminho CUDA funciona sem kernels fundidos exclusivos de sm_80+). Para usar o modo quente simultâneo NMT+TTS (~5,7 GB de pico), recomenda-se 6 GB com desktop leve; se VRAM for muito disputada por outras apps, feche abas/apps pesados ou desmarque `keep_warm`.
+- **GPU NVIDIA com ~6 GB de VRAM ou mais** (testado em RTX 2060 6 GB Turing sm_75 — o caminho CUDA funciona sem kernels fundidos exclusivos de sm_80+). Com o pipeline em 2 fases, NMT e TTS não dividem VRAM simultaneamente (~3–4 GB de pico de cada vez); ainda assim feche apps pesados de GPU e use `keep_warm` desmarcado para voltar a ~0,6 GB de VRAM ao terminar.
 - **~15 GB livres em disco** para runtimes, pesos e `.venv`; **16 GB de RAM** recomendados.
 - Não requer `sudo` nem administração, nem Docker.
 
@@ -325,6 +328,38 @@ Variáveis de ambiente úteis:
 
 ---
 
+
+### Vozes públicas pt-BR já baixadas (Clonagem fixa)
+
+Além de `Sofia Natural` e `Sofia Narradora`, o perfil padrão inclui duas referências femininas brasileiras públicas de alta qualidade, **já baixadas e versionadas em `refs/`** (licença **CC BY 4.0**, fontes e créditos detalhados em [`refs/VOICE_SOURCES.md`](refs/VOICE_SOURCES.md)):
+
+- **Clara Livros (audiolivro BR)** — narradora real de fábulas/prosa em LibriVox (dataset MLS `facebook/multilingual_librispeech`, `speaker_id=9958`). Transcrita pelo Parakeet ASR, SNR ~47 dB; ritmo de narração de livro calmo e constante.
+- **Lúcia Clara (jovem BR)** — voz feminina jovem do Google FLEURS `pt_br` (`CC BY 4.0`), 0% de divergência no Parakeet ASR, pitch claro (~226 Hz).
+
+### Congelar Voice Design em um perfil de Clonagem fixa
+
+Voice Design (`--instruct`) sorteia um timbre novo a cada chamada, o que causa troca de voz entre trechos. Para usar a **mesma voz sintética o livro inteiro**, o painel de perfis tem o botão **"Congelar em Clone fixo"**:
+
+1. Escolha qualquer perfil de Voice Design (ou monte o `instruct` clicando nas tags).
+2. Clique em **Congelar em Clone fixo** (ou ajuste o nome antes).
+3. O backend sintetiza um texto-âncora em pt-BR com `num_inference_steps=32` (`POST /api/voice-profiles/freeze-design`), transcreve a frase falada com **Parakeet ASR** (alinhamento exato `voice_ref + reference_text`) e salva um perfil customizado de `kind="clone"`, já selecionado na UI, com amostra tocando automaticamente.
+4. Como perfil customizado usa `voice_ref` inline, funciona sem precisar reiniciar o `audiocpp_server`. O perfil congelado pode ser excluído pela lixeira/botão Excluir meu perfil.
+
+### Throughput 16 vs 32 passos e ETA na tela (RTX 2060 6 GB)
+
+Medido no job real `20261230_040345_69ffc0` (32 passos, `Clara Livros`, `speed=1,08`, Riva 4B e OmniVoice simultâneos na mesma placa de 6 GB, VRAM ~5,55 GB usada):
+
+- **16 passos:** ~**4,3–6,4× RT** de síntese TTS pura (média de segmentos reais; trechos curtos/médios sobem para ~6,3–6,4× RT). Tradução Riva quente cai para **~0,7–1,8 s/trecho** quando não há pressão de VRAM.
+- **32 passos:** caiu para **~1,13–1,34× RT** médio de TTS puro (segmentos longos de 58–78 palavras caíram a **0,85–0,99× RT** — cerca de 27–33 s de TTS por segmento). Na RTX 2060 de 6 GB, 32 passos custou ~**3,5–4,5× mais tempo de TTS** que 16 passos. Com tradução (~7,6–9,3 s/trecho sob pressão de VRAM de ~5,55 GB) e SR final ligado (`use_sr=true`, medido a ~**4,6× RT** no master completo), o throughput ponta a ponta ficou em torno de **~0,65× RT de áudio por tempo de parede** para um livro estimado em ~9,8 h de áudio (ETA de ~12,5 h).
+- **ETA ao vivo (frontend, sem reiniciar backend):** novo cartão verde **ETA (restante)** no HUD (`#m-eta`), atualizado a cada 1 s a partir da média móvel dos últimos 12 trechos concluídos (`gen_s` de TTS + tradução por trecho + overhead) e somando a estimativa do master/SR final (`total_audio_s_est / 4.6`). O tempo decorrido (`#live-timer`) mostra também **`Fim previsto HH:MM`** e passar o mouse sobre o ETA mostra o tooltip com o horário previsto.
+
+### Pronúncia, tonicidade e ritmo (achados medidos)
+
+- O código oficial do OmniVoice (`language_map.inc` do `audio.cpp`) usa apenas o código ISO `"pt"` (`{"pt", "Portuguese"}` — não existe `"pt-br"`); o app envia `language="pt"`.
+- Esticamentos como `"apagará"` virando `"apagaraaaa"` vêm da **estimativa de orçamento de frames de áudio** do modelo: com referência muito coloquial (hesitações) e frases muito longas com múltiplas orações, a duração estimada fica acima da fala real e o modelo preenche o excesso alongando vogais ou inserindo palavras. Mitigações aplicadas:
+  - Fatias internas de síntese para perfis de clonagem reduzidas de **48 para 32 palavras máximas** por chamada (`split_into_phrases`), mantendo a reunião com pausas naturais (`prosody.py`).
+  - Referências de **narradoras de audiolivro** (ritmo estável) disponíveis de forma nativa, mais indicadas para prosa literária do que a referência coloquial.
+- O parâmetro nativo `speed` do OmniVoice (`options.speed`) controla o ritmo (`>1` mais rápido, `<1` mais lento). Na caixa de amostra do perfil, os chips rápidos `0,85×` `0,95×` `1,00×` `1,08×` `1,18×` geram/tocam a **mesma amostra com a mesma seed** em cada ritmo para comparação A/B direta. Em perfis de Voice Design, a amostra usa as **tags `instruct` atualmente editadas** na caixa de texto (`instruct_override`).
 
 ### Amostra de perfil e velocidade da fala
 

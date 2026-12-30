@@ -309,6 +309,7 @@
     const isPdf = lowerName.endsWith(".pdf");
     const isEpub = lowerName.endsWith(".epub");
     $("page-range-box").hidden = !(isPdf || isEpub);
+    dropzone.hidden = true;
     const labelText = isPdf ? "página" : "seção";
     $("range-unit-from").textContent = labelText;
     $("range-unit-to").textContent = labelText;
@@ -332,6 +333,7 @@
     fileInput.value = "";
     $("selected-file").hidden = true;
     $("page-range-box").hidden = true;
+    dropzone.hidden = false;
     $("start-btn").disabled = true;
   });
 
@@ -406,13 +408,17 @@
         mw.textContent = "⚠ Voz Automática (auto voice) não trava personagem nem referência de sotaque — a voz e o sotaque podem variar de trecho para trecho. Use apenas para testes rápidos.";
       }
     }
+    $("design-freeze-box").hidden = !isDesign;
+    $("profile-actions-row").hidden = Boolean(p.builtin);
+    syncSpeedChips();
     const pAudio = $("profile-preview-audio");
-    if (pAudio && pAudio.dataset.forProfile && pAudio.dataset.forProfile !== p.id) {
+    if (pAudio && pAudio.dataset.forProfile !== p.id) {
       pAudio.pause();
       pAudio.removeAttribute("src");
       pAudio.hidden = true;
+      pAudio.dataset.forProfile = p.id;
       $("preview-status").className = "preview-status";
-      $("preview-status").textContent = "Ouça uma frase nova narrada em pt-BR com este perfil (compara timbre e sotaque sem gastar créditos de livro).";
+      $("preview-status").textContent = "Ouça uma frase nova em pt-BR com este perfil. Clique em um ritmo abaixo para comparar velocidades com a mesma voz.";
       $("refresh-preview-btn").hidden = true;
     }
     const refLink = $("ref-audio-link");
@@ -420,6 +426,13 @@
       refLink.hidden = !isClone;
       refLink.href = isClone ? `/api/voice-profiles/${p.id}/ref-audio` : "#";
     }
+  }
+
+  function syncSpeedChips() {
+    const cur = parseFloat(($("speech-speed") && $("speech-speed").value) || "1") || 1.0;
+    document.querySelectorAll(".pspeed-chip").forEach((c) => {
+      c.classList.toggle("active", Math.abs(parseFloat(c.dataset.speed) - cur) < 0.001);
+    });
   }
 
   async function runProfilePreview(refresh) {
@@ -430,13 +443,19 @@
     const status = $("preview-status");
     const audio = $("profile-preview-audio");
     const speed = parseFloat(($("speech-speed") && $("speech-speed").value) || "1") || 1.0;
+    const prof = (state.profiles || []).find((x) => x.id === pid);
+    syncSpeedChips();
     btn.disabled = true;
     status.className = "preview-status";
     status.textContent = refresh
       ? "Gerando nova amostra na GPU (sem cache)..."
       : `Gerando amostra a ${speed.toFixed(2)}× (na 1ª vez pode levar ~15–25 s se a GPU estiver fria; depois é instantâneo)...`;
     try {
-      const r = await fetch(`/api/voice-profiles/${encodeURIComponent(pid)}/preview?speed=${speed}&refresh=${refresh ? "true" : "false"}`, { method: "POST" });
+      let url = `/api/voice-profiles/${encodeURIComponent(pid)}/preview?speed=${speed}&refresh=${refresh ? "true" : "false"}`;
+      if (prof && prof.kind === "design" && $("profile-instruct").value.trim()) {
+        url += `&instruct_override=${encodeURIComponent($("profile-instruct").value.trim())}`;
+      }
+      const r = await fetch(url, { method: "POST" });
       const d = await r.json();
       if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
       if ($("omni-profile-select").value !== pid) return;
@@ -495,7 +514,61 @@
 
   $("preview-profile-btn").addEventListener("click", () => runProfilePreview(false));
   $("refresh-preview-btn").addEventListener("click", () => runProfilePreview(true));
+  document.querySelectorAll(".pspeed-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      $("speech-speed").value = chip.dataset.speed;
+      syncSpeedChips();
+      runProfilePreview(false);
+    });
+  });
+
+  function defaultFreezeName(instruct) {
+    const toks = instruct.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+    const map = {
+      "female": "Feminina", "male": "Masculina", "young adult": "Jovem", "middle-aged": "Madura",
+      "elderly": "Madura", "teenager": "Jovem", "low pitch": "Calma", "very low pitch": "Grave",
+      "high pitch": "Clara", "moderate pitch": "Clara", "whisper": "Sussurrada",
+    };
+    const parts = [...new Set(toks.map((t) => map[t]).filter(Boolean))];
+    return (parts.length ? parts.join(" ") : "Voz Design") + " (Fixa)";
+  }
+
+  $("freeze-design-btn").addEventListener("click", async () => {
+    const instruct = $("profile-instruct").value.trim();
+    const fStatus = $("freeze-status");
+    fStatus.className = "preview-status";
+    if (!instruct) {
+      fStatus.textContent = "Escolha ao menos um atributo instruct (ex.: female, young adult, moderate pitch).";
+      return;
+    }
+    const name = $("freeze-profile-name").value.trim() || defaultFreezeName(instruct);
+    const btn = $("freeze-design-btn");
+    btn.disabled = true;
+    fStatus.textContent = "Sintetizando referência única com este instruct e alinhando com Parakeet ASR (pode levar ~30–50 s)...";
+    try {
+      const r = await fetch("/api/voice-profiles/freeze-design", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, instruct, speed: parseFloat($("speech-speed").value || "1") || 1.0, seed: 7 }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
+      $("freeze-profile-name").value = "";
+      fStatus.textContent = `Perfil fixo "${d.name}" criado!`;
+      await loadVoiceProfiles(d.id);
+      $("preview-status").className = "preview-status";
+      $("preview-status").textContent = `✓ "${d.name}" virou perfil de Clonagem fixa. Gerando amostra para você conferir...`;
+      runProfilePreview(false);
+    } catch (e) {
+      fStatus.className = "preview-status error";
+      fStatus.textContent = `Não foi possível congelar a voz: ${e.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   $("speech-speed").addEventListener("change", () => {
+    syncSpeedChips();
     const audio = $("profile-preview-audio");
     if (audio && audio.dataset.forProfile) {
       audio.pause();
@@ -588,10 +661,108 @@
 
   loadVoiceProfiles();
 
+  function fmtEta(sec) {
+    if (sec == null || !isFinite(sec)) return "--";
+    const s = Math.max(0, Math.round(sec / 10) * 10);
+    if (s === 0) return "quase lá";
+    const h = Math.floor(s / 3600);
+    const m = Math.round((s % 3600) / 60);
+    if (h > 0) return `${h}h ${String(m).padStart(2, "0")}min`;
+    const mOnly = Math.floor(s / 60);
+    if (mOnly > 0) return `${mOnly}min`;
+    return `${s}s`;
+  }
+
+  function computeEtaSeconds(j) {
+    if (!j || (j.status !== "running" && j.status !== "queued")) return null;
+    const segs = j.segments || [];
+    const done = segs.filter((s) => s.status === "done");
+    const total = (j.progress && j.progress.total) || segs.length;
+    const doneCount = done.length || (j.progress && j.progress.done) || 0;
+    const rem = Math.max(0, total - doneCount);
+
+    if (j.stage === "super_resolving") {
+      if (!state._srStageStart) state._srStageStart = Date.now() / 1000;
+      const avgAudio = doneCount ? ((j.stats.total_audio_s || 0) / doneCount) : 0;
+      const estSrTotal = (avgAudio * Math.max(1, total)) / 4.6 + 30;
+      return Math.max(0, estSrTotal - (Date.now() / 1000 - state._srStageStart));
+    }
+    state._srStageStart = null;
+    if (rem === 0 && j.status === "queued") return null;
+
+    const recent = done.slice(-12).filter((s) => s.gen_s);
+    const avgGen = recent.length
+      ? recent.reduce((a, s) => a + (s.gen_s || 0), 0) / recent.length
+      : 8.0;
+    const avgAudio = doneCount ? ((j.stats.total_audio_s || 0) / doneCount) : 18.0;
+
+    // Two-phase pipeline: during Phase 1 (translating, before TTS loop) include remaining
+    // translation for ALL pending EN segments plus full synthesis estimate for the whole book.
+    const isPhase1 = j.stage === "translating" || (doneCount < 3 && segs.some((s) => s.status === "translating"));
+    if (isPhase1) {
+        const trAll = segs.filter((s) => s.needs_translation);
+        const trDone = trAll.filter((s) => s.status === "translated" || s.status === "synthesizing" || s.status === "done").length;
+        const trRem = Math.max(0, trAll.length - trDone);
+        const avgTr = trDone > 0 ? (j.stats.translation_s || 0) / trDone : 1.5;
+        const steps = j.num_steps === 32 ? 32 : 16;
+        const rtEst = steps === 32 ? 1.4 : 4.8;
+        const genPerSegEst = doneCount >= 3 ? avgGen : Math.max(2.0, avgAudio / rtEst);
+        const synthAllEta = total * (genPerSegEst + 0.4);
+        let srAllEta = 0;
+        if (j.use_sr && j.engine === "omnivoice") srAllEta = (avgAudio * total) / 4.6 + 45;
+        return trRem * (avgTr + 0.15) + synthAllEta + srAllEta;
+    }
+
+    // Phase 2: all texts already translated -> no translation time remains in the loop.
+    const stillUntranslated = segs.filter((s) => s.status !== "done" && s.needs_translation && !s.text_ptbr).length;
+    const trAvgAll = (j.stats.translation_s || 0) / Math.max(1, doneCount);
+    const trPerRemSeg = stillUntranslated > 0 ? trAvgAll : 0;
+
+    const segLoopEta = rem * (avgGen + trPerRemSeg + 0.4);
+    let srTailEta = 0;
+    if (j.use_sr && !j.sr_applied && j.engine === "omnivoice") {
+      const estTotalAudio = avgAudio * total;
+      srTailEta = estTotalAudio / 4.6 + 45; // SR medido ~4,6× RT + margem de merge
+    }
+    return segLoopEta + srTailEta;
+  }
+
+  function updateEtaHud() {
+    const j = state.job;
+    const el = $("m-eta");
+    if (!el) return;
+    if (!j || !j.started_ts) {
+      el.textContent = "--";
+      el.title = "";
+      return;
+    }
+    if (j.status === "completed") {
+      el.textContent = "Concluído";
+      el.title = "";
+      return;
+    }
+    if (j.status !== "running" && j.status !== "queued") {
+      el.textContent = "--";
+      el.title = "";
+      return;
+    }
+    const eta = computeEtaSeconds(j);
+    el.textContent = eta != null ? `~${fmtEta(eta)}` : "--";
+    if (eta != null) {
+      const finish = new Date(Date.now() + eta * 1000);
+      const clock = `${String(finish.getHours()).padStart(2, "0")}:${String(finish.getMinutes()).padStart(2, "0")}`;
+      el.title = `Previsão de conclusão: ${clock} (inclui tradução e SR final)`;
+      el.dataset.finishClock = clock;
+    } else {
+      el.title = "";
+    }
+  }
+
   setInterval(() => {
     const j = state.job;
     if (!j || !j.started_ts) {
       $("live-timer").textContent = "Tempo: 00:00";
+      updateEtaHud();
       return;
     }
     const end = (j.status === "running" || j.status === "queued") ? (Date.now() / 1000) : (j.finished_ts || Date.now() / 1000);
@@ -600,7 +771,9 @@
     const mm = Math.floor((sec % 3600) / 60);
     const ss = sec % 60;
     const label = hh > 0 ? `${hh}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}` : `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
-    $("live-timer").textContent = `Tempo: ${label}`;
+    const clock = state.job && (state.job.status === "running" || state.job.status === "queued") ? ($("m-eta").dataset.finishClock || "") : "";
+    $("live-timer").textContent = `Tempo: ${label}${clock ? " · Fim previsto: " + clock : ""}`;
+    updateEtaHud();
   }, 1000);
   document.querySelectorAll(".pill[data-voice]").forEach((p) => {
     p.addEventListener("click", () => {
@@ -999,6 +1172,7 @@
     }
 
     updatePipeline(job);
+    updateEtaHud();
     renderSegments(job.segments);
   }
 
