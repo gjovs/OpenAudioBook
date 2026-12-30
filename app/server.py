@@ -1,4 +1,7 @@
 import argparse
+import hashlib
+import json
+import re
 import subprocess
 import time
 import webbrowser
@@ -9,12 +12,23 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+import soundfile as sf
+
 from . import config, jobs
+from .fluid_runtime import fluid_runtime
+from .mastering import master_waveform
 from .voice_profiles import (
     create_custom_clone_profile,
     delete_custom_profile,
+    get_profile,
     list_profiles,
     public_profile,
+)
+
+PREVIEW_DIR = config.DATA_DIR / "previews"
+PREVIEW_SAMPLE_TEXT = (
+    "Quando a noite desceu sobre o vale, ela abriu a janela e respirou fundo. "
+    "As estrelas brilhavam em silêncio sobre as montanhas, e uma brisa suave anunciava que algo extraordinário estava prestes a acontecer."
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -127,6 +141,7 @@ async def create_job_endpoint(
     prosody_mode: str = Form("subtle"),
     keep_warm: bool = Form(False),
     skip_front_matter: bool = Form(True),
+    speech_speed: float = Form(1.0),
     ref_audio: UploadFile | None = File(None),
 ):
     if engine not in ("magpie", "chatterbox", "omnivoice"):
@@ -137,6 +152,8 @@ async def create_job_endpoint(
         raise HTTPException(status_code=400, detail="num_steps deve ser 16 (rápido) ou 32 (qualidade extra).")
     if prosody_mode not in ("off", "subtle", "moderado"):
         raise HTTPException(status_code=400, detail="prosody_mode deve ser off, subtle ou moderado.")
+    if not (0.7 <= speech_speed <= 1.5):
+        raise HTTPException(status_code=400, detail="speech_speed deve estar entre 0.7 e 1.5 (1.0 = velocidade natural).")
     if instruct.strip():
         from .voice_profiles import validate_instruct
         try:
@@ -187,6 +204,7 @@ async def create_job_endpoint(
             prosody_mode=prosody_mode,
             keep_warm=keep_warm,
             skip_front_matter=skip_front_matter,
+            speech_speed=speech_speed,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Erro ao processar PDF: {e}") from e
@@ -224,6 +242,97 @@ def delete_voice_profile_endpoint(profile_id: str):
     if not ok:
         raise HTTPException(status_code=400, detail="Perfil não encontrado ou é um perfil padrão do sistema (não removível).")
     return {"ok": True}
+
+
+@app.post("/api/voice-profiles/{profile_id}/preview")
+def generate_profile_preview(profile_id: str, speed: float = 1.0, refresh: bool = False):
+    profile = get_profile(profile_id)
+    if not profile:
+        raise HTTPException(status_code=404, detail="Perfil de voz não encontrado.")
+    if not (0.7 <= speed <= 1.5):
+        raise HTTPException(status_code=400, detail="speed deve estar entre 0.7 e 1.5.")
+    if jobs.is_any_job_running():
+        raise HTTPException(status_code=409, detail="Há um audiobook em geração na GPU agora. Aguarde terminar ou pare o job antes de ouvir amostras.")
+
+    kind = profile["kind"]
+    ref_wav = profile.get("ref_wav") or ""
+    ref_text = profile.get("ref_text", "") if kind == "clone" else ""
+    instruct = (profile.get("instruct") or "") if kind == "design" else ""
+    ref_mtime = Path(ref_wav).stat().st_mtime if ref_wav and Path(ref_wav).is_file() else 0
+    raw_key = f"{profile['id']}|{kind}|{instruct}|{ref_wav}|{ref_mtime}|{ref_text}|{round(speed, 3)}"
+    digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:12]
+    PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    stem = f"{profile_id}_{digest}"
+    wav_path = PREVIEW_DIR / f"{stem}.wav"
+    meta_path = PREVIEW_DIR / f"{stem}.json"
+
+    if not refresh and wav_path.is_file() and meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        return {**meta, "ok": True, "cached": True, "audio_url": f"/api/voice-previews/{wav_path.name}"}
+
+    preset_name = profile["id"] if (kind == "clone" and profile.get("builtin")) else None
+    raw_wav = PREVIEW_DIR / f"{stem}_raw.wav"
+    try:
+        gen_s, _dur_tts, native_sr = fluid_runtime.synthesize_omnivoice(
+            PREVIEW_SAMPLE_TEXT, raw_wav,
+            kind=kind, preset_name=preset_name,
+            ref_wav=ref_wav or None, ref_text=ref_text,
+            steps=16, seed=7, instruct=instruct or None, speed=speed,
+        )
+        arr, sr = sf.read(str(raw_wav), dtype="float32")
+        mastered = master_waveform(arr, sr)
+        sf.write(str(wav_path), mastered, sr, subtype="PCM_16")
+        duration_s = len(mastered) / float(sr)
+        words = len(PREVIEW_SAMPLE_TEXT.split())
+        meta = {
+            "profile_id": profile_id,
+            "profile_name": profile["name"],
+            "kind": kind,
+            "text": PREVIEW_SAMPLE_TEXT,
+            "duration_s": round(duration_s, 2),
+            "wpm": round(words / max(duration_s, 0.1) * 60, 1),
+            "gen_s": round(gen_s, 2),
+            "speed": round(speed, 3),
+            "sample_rate": sr,
+        }
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        old_wavs = sorted(
+            [p for p in PREVIEW_DIR.glob(f"{profile_id}_*.wav") if p != wav_path],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for extra in old_wavs[7:]:
+            for victim in (extra, extra.with_suffix(".json")):
+                try:
+                    victim.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return {**meta, "ok": True, "cached": False, "audio_url": f"/api/voice-previews/{wav_path.name}"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Falha ao gerar amostra de voz: {e}") from e
+    finally:
+        raw_wav.unlink(missing_ok=True)
+
+
+@app.get("/api/voice-previews/{name}")
+def get_profile_preview_wav(name: str):
+    if not re.fullmatch(r"[A-Za-z0-9_]+\.wav", name or ""):
+        raise HTTPException(status_code=400, detail="Nome de arquivo inválido.")
+    wav_path = PREVIEW_DIR / name
+    if not wav_path.is_file():
+        raise HTTPException(status_code=404, detail="Amostra não encontrada (gere novamente).")
+    return FileResponse(str(wav_path), media_type="audio/wav")
+
+
+@app.get("/api/voice-profiles/{profile_id}/ref-audio")
+def get_profile_reference_audio(profile_id: str):
+    profile = get_profile(profile_id)
+    if not profile or profile.get("kind") != "clone" or not profile.get("ref_wav"):
+        raise HTTPException(status_code=404, detail="Perfil sem áudio de referência.")
+    p = Path(profile["ref_wav"])
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail="Arquivo de referência não encontrado no disco.")
+    return FileResponse(str(p), media_type="audio/wav")
 
 
 @app.get("/api/jobs")

@@ -316,7 +316,7 @@ Variáveis de ambiente úteis:
 | `GET /api/voice-profiles` | Lista perfis (`profiles`) e grupos de tokens de `instruct` válidos (`instruct_groups`) |
 | `POST /api/voice-profiles` | Cria perfil de clonagem personalizado (`name` + arquivo `audio`, transcrito via Parakeet ASR; retorna 201) |
 | `DELETE /api/voice-profiles/{id}` | Remove um perfil personalizado (perfis built-in não são removíveis) |
-| `POST /api/jobs` | `multipart/form-data`: `file`, `engine` (`omnivoice`/`chatterbox`/`magpie`), `profile_id`, `prosody_mode` (`off`/`subtle`/`moderado`), `sample_rate` (≥44100), `num_steps` (16/32), `use_sr` (bool), `keep_warm` (bool), `instruct` (opcional p/ design), `lang_mode` (`auto`/`en`/`pt`), `start_page`, `end_page`, `skip_front_matter` (bool, default `true`), `voice` (Magpie), `ref_audio` (inline p/ Chatterbox) |
+| `POST /api/jobs` | `multipart/form-data`: `file`, `engine` (`omnivoice`/`chatterbox`/`magpie`), `profile_id`, `prosody_mode` (`off`/`subtle`/`moderado`), `sample_rate` (≥44100), `num_steps` (16/32), `use_sr` (bool), `keep_warm` (bool), `instruct` (opcional p/ design), `lang_mode` (`auto`/`en`/`pt`), `start_page`, `end_page`, `skip_front_matter` (bool, default `true`), `speech_speed` (float `0.7`–`1.5`, default `1.0`; parâmetro nativo `speed` do OmniVoice: `>1` fala mais rápido, `<1` mais lento), `voice` (Magpie), `ref_audio` (inline p/ Chatterbox) |
 | `GET /api/jobs` / `GET /api/jobs/{id}` | Lista / detalhe do job (inclui `progress.translated`, `progress.done`, `started_ts`, `stats.breaths_added`, `stats.effective_rtfx`) |
 | `POST /api/jobs/{id}/cancel` | Cancela job específico |
 | `GET /api/jobs/{id}/download` | Baixa `audiobook.wav` completo masterizado |
@@ -324,6 +324,13 @@ Variáveis de ambiente úteis:
 | `GET /api/sample` | Baixa o PDF de exemplo |
 
 ---
+
+
+### Amostra de perfil e velocidade da fala
+
+- **Ouvir amostra do perfil (UI):** botão no painel de perfis de voz gera uma frase nova narrada em pt-BR com exatamente o timbre/referência daquele perfil (`POST /api/voice-profiles/{id}/preview?speed=...`), com cache em `data/previews/` para tocar instantaneamente nas próximas vezes, botão `↻` para gerar nova amostra, link para ouvir o **áudio de referência original** e proteção de GPU (retorna HTTP 409 enquanto houver job de livro rodando).
+- **Velocidade da fala falada (`speech_speed`):** o OmniVoice aceita `speed` nativamente no request (`options.speed`): valores `> 1.0` geram áudio mais curto (fala mais rápida) e `< 1.0` mais lento (fonte: `docs/generation-parameters.md` do `k2-fsa/OmniVoice` e `model_specs/omnivoice.json` do `audio.cpp`). É seleção de ritmo na UI (`0,85×` a `1,18×`), enviado tanto na amostra quanto em todos os trechos do livro.
+- **Ritmo medido (palavras/min):** o modelo não retorna um número de WPM pronto; o app mede `palavras / duração do TTS` de cada trecho (`wpm` no segmento) e exibe a média no HUD (`Ritmo (X.XX×)` em `ppm`) e o valor individual em cada cartão de trecho.
 
 ## Testes e benchmark reproduzível
 

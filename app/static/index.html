@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OpenAudioBook · Neural PDF/EPUB to pt-BR Voice</title>
-  <link rel="stylesheet" href="/static/style.css?v=9" />
+  <link rel="stylesheet" href="/static/style.css?v=10" />
 </head>
 <body>
   <canvas id="neural-canvas" aria-hidden="true"></canvas>
@@ -133,6 +133,16 @@
             <p id="profile-ref-text"></p>
           </details>
 
+          <div class="profile-preview-box">
+            <div class="profile-preview-btns">
+              <button type="button" class="btn btn-mini preview-btn" id="preview-profile-btn">▶ Ouvir amostra do perfil</button>
+              <button type="button" class="btn btn-mini btn-ghost" id="refresh-preview-btn" title="Gerar amostra nova sem usar cache" hidden>↻</button>
+              <a class="ref-audio-link" id="ref-audio-link" target="_blank" rel="noopener" hidden>ouvir referência original</a>
+            </div>
+            <div class="preview-status" id="preview-status">Ouça uma frase nova narrada em pt-BR com este perfil (compara timbre e sotaque sem gastar créditos de livro).</div>
+            <audio id="profile-preview-audio" class="profile-preview-audio" controls preload="none" hidden></audio>
+          </div>
+
           <div class="profile-actions-row">
             <button type="button" class="btn btn-mini danger-mini" id="delete-profile-btn" hidden>Excluir meu perfil</button>
           </div>
@@ -172,6 +182,16 @@
               <select id="sample-rate">
                 <option value="44100" selected>44,1 kHz (padrão CD)</option>
                 <option value="48000">48 kHz</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Velocidade da fala falada (speed)</span>
+              <select id="speech-speed">
+                <option value="0.85">0,85× — mais calma e pausada</option>
+                <option value="0.95">0,95× — levemente mais lenta</option>
+                <option value="1.0" selected>1,00× — natural (padrão)</option>
+                <option value="1.08">1,08× — ágil</option>
+                <option value="1.18">1,18× — rápida e dinâmica</option>
               </select>
             </label>
           </div>
@@ -368,6 +388,6 @@
     </footer>
   </div>
 
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>

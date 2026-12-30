@@ -65,6 +65,7 @@ def public_job(job: dict, include_texts: bool = True) -> dict:
             "t3_tok_s": s.get("t3_tok_s"),
             "breaths": s.get("breaths", 0),
             "rtfx": s.get("rtfx"),
+            "wpm": s.get("wpm"),
         }
         if include_texts:
             item["orig_text"] = s.get("orig_text", "")[:420]
@@ -93,6 +94,7 @@ def public_job(job: dict, include_texts: bool = True) -> dict:
         "profile_id": job.get("profile_id"),
         "prosody_mode": job.get("prosody_mode"),
         "keep_warm": job.get("keep_warm"),
+        "speech_speed": job.get("speech_speed", 1.0),
         "use_sr": job.get("use_sr"),
         "format": job.get("format", "pdf"),
         "profile_name": job.get("profile_name"),
@@ -120,6 +122,7 @@ def public_job(job: dict, include_texts: bool = True) -> dict:
             "elapsed_s": round((job.get("finished_ts") or time.time()) - (job.get("started_ts") or job.get("created_ts") or time.time()), 1) if job.get("started_ts") else 0.0,
             "effective_rtfx": round(total_audio_s / job["synth_wall_s"], 2) if job.get("synth_wall_s") and total_audio_s else None,
             "avg_t3_tok_s": live_t3_tok_s,
+            "avg_wpm": round(sum(s["wpm"] for s in done_segs_live if s.get("wpm")) / max(1, sum(1 for s in done_segs_live if s.get("wpm"))), 1) if any(s.get("wpm") for s in done_segs_live) else None,
             "translation_s": round(job.get("translation_s", 0.0), 2),
             "sr_s": job.get("sr_s"),
             "sr_applied": job.get("sr_applied"),
@@ -182,6 +185,7 @@ def create_job(
     prosody_mode: str = "subtle",
     keep_warm: bool = False,
     skip_front_matter: bool = True,
+    speech_speed: float = 1.0,
 ) -> dict:
     ext = Path(filename).suffix.lower()
     if ext not in SUPPORTED_EXTS:
@@ -247,6 +251,7 @@ def create_job(
         "profile_id": profile_id,
         "prosody_mode": prosody_mode,
         "keep_warm": bool(keep_warm),
+        "speech_speed": round(float(speech_speed), 3),
         "breaths_added": 0,
         "pages": {
             "from": doc_meta["from"],
@@ -490,6 +495,7 @@ def _synthesize_with_omnivoice(job: dict) -> None:
         prosody_mode = "subtle"
     job["prosody_mode"] = prosody_mode
     steps = int(job.get("num_steps") or 16)
+    speech_speed = float(job.get("speech_speed") or 1.0)
 
     _set_stage(job, "freeing_vram", "Liberando servidor Magpie/NMT para manter a VRAM livre...")
     runtime.stop()
@@ -546,7 +552,7 @@ def _synthesize_with_omnivoice(job: dict) -> None:
         "Olá.", warm_wav,
         kind=kind, preset_name=preset_name if kind == "clone" else None,
         ref_wav=ref_wav, ref_text=ref_text, steps=steps, seed=1,
-        instruct=instruct if kind == "design" else None,
+        instruct=instruct if kind == "design" else None, speed=speech_speed,
     )
     warm_wav.unlink(missing_ok=True)
     _save_manifest(job)
@@ -585,13 +591,16 @@ def _synthesize_with_omnivoice(job: dict) -> None:
 
         phrases = [] if kind != "clone" or seg.get("is_heading") or prosody_mode == "off" else split_into_phrases(text, max_words=48)
         seg_seed = 42 + seg["index"] if kind == "clone" else 7
+        spoken_s = 0.0
         if len(phrases) <= 1:
             gen_s, _dur_tts, native_sr = fluid_runtime.synthesize_omnivoice(
                 text, native_wav,
                 kind=kind, preset_name=preset_name if kind == "clone" else None,
                 ref_wav=ref_wav, ref_text=ref_text, steps=steps,
                 seed=seg_seed, instruct=instruct if kind == "design" else None,
+                speed=speech_speed,
             )
+            spoken_s = float(_dur_tts or 0.0)
             arr, _ = sf.read(str(native_wav), dtype="float32")
         else:
             ph_wavs = []
@@ -601,13 +610,15 @@ def _synthesize_with_omnivoice(job: dict) -> None:
                     _mark_cancelled(job)
                     return
                 ph_path = native_dir / f"seg_{seg['index']:04d}_ph{p_idx:02d}.wav"
-                w_s, _, ph_sr = fluid_runtime.synthesize_omnivoice(
+                w_s, ph_dur, ph_sr = fluid_runtime.synthesize_omnivoice(
                     ph_text, ph_path,
                     kind=kind, preset_name=preset_name if kind == "clone" else None,
                     ref_wav=ref_wav, ref_text=ref_text, steps=steps,
                     seed=100 + seg["index"] * 31 + p_idx,
                     instruct=instruct if kind == "design" else None,
+                    speed=speech_speed,
                 )
+                spoken_s += float(ph_dur or 0.0)
                 native_sr = ph_sr
                 gen_s += w_s
                 arr_p, _ = sf.read(str(ph_path), dtype="float32")
@@ -630,6 +641,7 @@ def _synthesize_with_omnivoice(job: dict) -> None:
         seg["gen_s"] = round(gen_s, 3)
         seg["audio_s"] = round(audio_s, 3)
         seg["rtfx"] = round(audio_s / max(gen_s, 1e-6), 2)
+        seg["wpm"] = round(len(seg["text_ptbr"].split()) / max(spoken_s, 0.1) * 60, 1) if spoken_s > 0 else None
         seg["breaths"] = seg_breaths
         seg["native_sr"] = native_sr
         seg["sample_rate"] = target_sr

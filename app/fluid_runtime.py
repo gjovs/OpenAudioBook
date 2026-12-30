@@ -123,9 +123,10 @@ class FluidVoiceRuntime:
         steps: int = 16,
         seed: int = 42,
         instruct: str | None = None,
+        speed: float = 1.0,
     ) -> tuple[float, float, int]:
         self.ensure_running()
-        options = {"language": "pt", "num_inference_steps": int(steps), "seed": int(seed)}
+        options = {"language": "pt", "num_inference_steps": int(steps), "seed": int(seed), "speed": float(speed)}
         payload = {"model": "omnivoice", "input": text, "options": options}
         if kind == "clone":
             if preset_name:

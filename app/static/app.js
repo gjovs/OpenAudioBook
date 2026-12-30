@@ -406,6 +406,53 @@
         mw.textContent = "⚠ Voz Automática (auto voice) não trava personagem nem referência de sotaque — a voz e o sotaque podem variar de trecho para trecho. Use apenas para testes rápidos.";
       }
     }
+    const pAudio = $("profile-preview-audio");
+    if (pAudio && pAudio.dataset.forProfile && pAudio.dataset.forProfile !== p.id) {
+      pAudio.pause();
+      pAudio.removeAttribute("src");
+      pAudio.hidden = true;
+      $("preview-status").className = "preview-status";
+      $("preview-status").textContent = "Ouça uma frase nova narrada em pt-BR com este perfil (compara timbre e sotaque sem gastar créditos de livro).";
+      $("refresh-preview-btn").hidden = true;
+    }
+    const refLink = $("ref-audio-link");
+    if (refLink) {
+      refLink.hidden = !isClone;
+      refLink.href = isClone ? `/api/voice-profiles/${p.id}/ref-audio` : "#";
+    }
+  }
+
+  async function runProfilePreview(refresh) {
+    const sel = $("omni-profile-select");
+    const pid = sel ? sel.value : state.profileId;
+    if (!pid) return;
+    const btn = $("preview-profile-btn");
+    const status = $("preview-status");
+    const audio = $("profile-preview-audio");
+    const speed = parseFloat(($("speech-speed") && $("speech-speed").value) || "1") || 1.0;
+    btn.disabled = true;
+    status.className = "preview-status";
+    status.textContent = refresh
+      ? "Gerando nova amostra na GPU (sem cache)..."
+      : `Gerando amostra a ${speed.toFixed(2)}× (na 1ª vez pode levar ~15–25 s se a GPU estiver fria; depois é instantâneo)...`;
+    try {
+      const r = await fetch(`/api/voice-profiles/${encodeURIComponent(pid)}/preview?speed=${speed}&refresh=${refresh ? "true" : "false"}`, { method: "POST" });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
+      if ($("omni-profile-select").value !== pid) return;
+      audio.pause();
+      audio.src = d.audio_url + "?v=" + Date.now();
+      audio.dataset.forProfile = pid;
+      audio.hidden = false;
+      status.textContent = `Amostra: ${d.duration_s.toFixed(1)} s · Ritmo falado: ~${Math.round(d.wpm)} palavras/min · Velocidade ${d.speed.toFixed(2)}× · Síntese em ${d.gen_s.toFixed(1)} s${d.cached ? " (cache)" : ""}`;
+      $("refresh-preview-btn").hidden = false;
+      try { await audio.play(); } catch (_) {}
+    } catch (e) {
+      status.className = "preview-status error";
+      status.textContent = `Não foi possível gerar a amostra: ${e.message}`;
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   async function loadVoiceProfiles(preferId) {
@@ -445,6 +492,21 @@
       renderProfileDetail();
     } catch (_) {}
   }
+
+  $("preview-profile-btn").addEventListener("click", () => runProfilePreview(false));
+  $("refresh-preview-btn").addEventListener("click", () => runProfilePreview(true));
+  $("speech-speed").addEventListener("change", () => {
+    const audio = $("profile-preview-audio");
+    if (audio && audio.dataset.forProfile) {
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.hidden = true;
+      audio.dataset.forProfile = "";
+      $("refresh-preview-btn").hidden = true;
+      $("preview-status").className = "preview-status";
+      $("preview-status").textContent = "Velocidade da fala alterada — clique em Ouvir amostra do perfil para ouvir o novo ritmo.";
+    }
+  });
 
   $("omni-profile-select").addEventListener("change", (e) => {
     state.profileId = e.target.value;
@@ -595,6 +657,7 @@
     fd.append("instruct", sendInstruct);
     fd.append("prosody_mode", $("prosody-mode").value);
     fd.append("keep_warm", $("keep-warm").checked ? "true" : "false");
+    if ($("speech-speed")) fd.append("speech_speed", $("speech-speed").value || "1.0");
     if (state.engine === "chatterbox" && $("ref-audio-input").files[0]) {
       fd.append("ref_audio", $("ref-audio-input").files[0]);
     }
@@ -782,7 +845,7 @@
     // Render or insert page cards in order using insertBefore (never moves existing playing nodes)
     let anchor = null;
     for (const s of pageItems) {
-      const cardSig = `${s.status}|${s.audio_url || ""}|${(s.text_ptbr || "").length}|${s.gen_s || ""}|${s.t3_tok_s || ""}|${s.breaths || 0}`;
+      const cardSig = `${s.status}|${s.audio_url || ""}|${(s.text_ptbr || "").length}|${s.gen_s || ""}|${s.t3_tok_s || ""}|${s.breaths || 0}|${s.wpm || ""}`;
       let card = cardMap.get(s.index) || null;
 
       if (!card) {
@@ -812,6 +875,7 @@
       if (s.rtfx) metaParts.push(`${s.rtfx}x RT`);
       if (s.t3_tok_s) metaParts.push(`T3 ${s.t3_tok_s} tok/s`);
       if (s.breaths) metaParts.push(`${s.breaths} respiro(s)`);
+      if (s.wpm) metaParts.push(`~${Math.round(s.wpm)} palavras/min`);
       const origHtml = s.needs_translation && s.text_ptbr ? `<p class="seg-text orig">EN: ${escapeHtml(s.orig_text)}</p>` : "";
       const audioHtml = s.audio_url
         ? `<div class="seg-audio-wrap"><audio class="seg-native-audio" controls preload="none" src="${s.audio_url}"></audio></div>`
@@ -916,8 +980,8 @@
       $("m-toks-label").textContent = "T3 tok/s";
       $("m-toks").textContent = job.stats.avg_t3_tok_s ? `${Math.round(job.stats.avg_t3_tok_s)}` : "--";
     } else {
-      $("m-toks-label").textContent = "Últ. trecho";
-      $("m-toks").textContent = job.stats.last_rtfx ? `${job.stats.last_rtfx}x RT` : "--";
+      $("m-toks-label").textContent = `Ritmo (${(job.speech_speed || 1).toFixed(2)}×)`;
+      $("m-toks").textContent = job.stats.avg_wpm ? `${Math.round(job.stats.avg_wpm)} ppm` : (job.stats.last_rtfx ? `${job.stats.last_rtfx}x RT` : "--");
     }
 
     const active = job.status === "running" || job.status === "queued";
