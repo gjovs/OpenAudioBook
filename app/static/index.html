@@ -36,6 +36,7 @@
         <div class="gpu-meta">
           <span id="vram-text">VRAM --/-- MiB</span>
           <span id="gpu-util">GPU --%</span>
+          <button type="button" class="free-vram-btn" id="free-vram-btn" title="Descarrega Magpie e Riva Translate da VRAM imediatamente">Liberar VRAM</button>
           <span class="engine-pill" id="engine-pill">INICIANDO</span>
         </div>
       </div>
@@ -90,20 +91,87 @@
         <div class="control-group">
           <div class="group-label">Motor de síntese</div>
           <div class="engine-cards">
-            <button type="button" class="engine-card active" data-engine="magpie">
+            <button type="button" class="engine-card omni-feature active" data-engine="omnivoice">
+              <div class="ec-title">OMNIVOICE FLUIDO ★ RECOMENDADO</div>
+              <div class="ec-desc">Clone de voz brasileira nativa · sem sotaque EN</div>
+              <div class="ec-tag">~7× RT · saída 44,1/48 kHz com SR neural</div>
+            </button>
+            <button type="button" class="engine-card" data-engine="magpie">
               <div class="ec-title">MAGPIE TURBO</div>
-              <div class="ec-desc">Runtime C++ NVIDIA · ~6× tempo real</div>
-              <div class="ec-tag">Ideal para livros completos</div>
+              <div class="ec-desc">C++ NVIDIA · ~9,7× RT</div>
+              <div class="ec-tag">Rascunho ultra-rápido (sotaque EN)</div>
             </button>
             <button type="button" class="engine-card" data-engine="chatterbox">
               <div class="ec-title">CHATTERBOX EXPRESS</div>
-              <div class="ec-desc">Fine-tune dedicado pt-BR · CUDA Graph</div>
-              <div class="ec-tag">~79 tok/s T3 · mais expressivo</div>
+              <div class="ec-desc">Fine-tune pt-BR · CUDA Graph</div>
+              <div class="ec-tag">~79 tok/s T3 · expressivo</div>
             </button>
           </div>
         </div>
 
-        <div class="control-group" id="magpie-voice-box">
+        <div class="control-group omni-options" id="omni-options">
+          <div class="group-label">Perfis de voz (clonagem BR / descrição / automática)</div>
+          <select id="omni-profile-select" class="profile-select"></select>
+          <p class="profile-desc" id="profile-desc">Carregando perfis...</p>
+
+          <label class="field" id="profile-instruct-box" hidden>
+            <span>Atributos Voice Design (instruct)</span>
+            <input type="text" id="profile-instruct" value="" />
+          </label>
+          <details class="ref-transcript" id="profile-ref-box" hidden>
+            <summary>Ver transcrição exata da referência (reference_text)</summary>
+            <p id="profile-ref-text"></p>
+          </details>
+
+          <div class="profile-actions-row">
+            <button type="button" class="btn btn-mini danger-mini" id="delete-profile-btn" hidden>Excluir meu perfil</button>
+          </div>
+
+          <details class="profile-creator">
+            <summary>+ Criar perfil de clonagem com seu áudio (WAV/MP3)</summary>
+            <div class="creator-body">
+              <input type="text" id="new-profile-name" placeholder="Nome do perfil (ex.: minha_voz_calma)" />
+              <input type="file" id="new-profile-audio" accept="audio/*,.wav,.mp3,.flac" />
+              <small>Áudio feminino com 5–12 s de fala clara funciona melhor. O <b>Parakeet ASR (NVIDIA)</b> transcreve automaticamente a frase exata para formar o par <code>voice_ref + reference_text</code>.</small>
+              <button type="button" class="btn btn-ghost" id="create-profile-btn">Criar perfil (transcrever via ASR)</button>
+              <span class="creator-status" id="profile-status"></span>
+            </div>
+          </details>
+
+          <div class="field-row" style="margin-top: 12px;">
+            <label class="field">
+              <span>Respiros e pausas naturais</span>
+              <select id="prosody-mode">
+                <option value="subtle" selected>Sutil (recomendado)</option>
+                <option value="moderado">Moderado</option>
+                <option value="off">Desligado (sem extras)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Passos de difusão</span>
+              <select id="omni-steps">
+                <option value="16" selected>16 (~7× RT)</option>
+                <option value="32">32 (qualidade extra)</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="field-row" style="margin-top: 10px;">
+            <label class="field">
+              <span>Frequência de saída do WAV (mín. 44,1 kHz)</span>
+              <select id="sample-rate">
+                <option value="44100" selected>44,1 kHz (padrão CD)</option>
+                <option value="48000">48 kHz</option>
+              </select>
+            </label>
+          </div>
+          <label class="sr-check">
+            <input type="checkbox" id="use-sr" checked />
+            <span>Super-resolução neural <b>MossFormer2 SR</b> no audiobook final (reconstrói agudos acima de 12 kHz)</span>
+          </label>
+        </div>
+
+        <div class="control-group" id="magpie-voice-box" hidden>
           <div class="group-label">Voz feminina</div>
           <div class="pill-row" id="voice-pills">
             <button type="button" class="pill active" data-voice="sofia">Sofia <small>feminina</small></button>
@@ -112,6 +180,15 @@
         </div>
 
         <div class="control-group cb-options" id="cb-options" hidden>
+          <div class="field-row" style="margin-bottom: 10px;">
+            <label class="field">
+              <span>Saída WAV mínima</span>
+              <select id="cb-sample-rate">
+                <option value="44100" selected>44,1 kHz</option>
+                <option value="48000">48 kHz</option>
+              </select>
+            </label>
+          </div>
           <div class="group-label">Chatterbox · expressividade & referência</div>
           <div class="field-row">
             <label class="field">

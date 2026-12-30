@@ -3,8 +3,10 @@
 
   const state = {
     file: null,
-    engine: "magpie",
+    engine: "omnivoice",
     voice: "sofia",
+    profiles: [],
+    profileId: "sofia_natural",
     job: null,
     pollTimer: null,
     playMode: "none",
@@ -220,8 +222,10 @@
   function highlightPlayingCard() {
     document.querySelectorAll(".seg-card").forEach((el) => {
       const idx = Number(el.dataset.segIdx);
-      const isCurrent = state.currentSegmentIndex === idx || (state.playMode === "full" && idx === 0);
-      el.classList.toggle("is-playing", Boolean(isCurrent && !audioEl.paused));
+      const segAudio = el.querySelector("audio");
+      const segPlaying = segAudio && !segAudio.paused;
+      const masterCurrent = (state.currentSegmentIndex === idx && state.playMode !== "none") || (state.playMode === "full" && idx === 0);
+      el.classList.toggle("is-playing", Boolean(segPlaying || (masterCurrent && !audioEl.paused)));
     });
   }
 
@@ -240,12 +244,31 @@
         $("gpu-dot").classList.toggle("busy", d.gpu.gpu_util_pct > 85);
       }
       const pill = $("engine-pill");
-      pill.textContent = d.magpie_server_ready ? "MAGPIE SERVER ON" : "SERVIDOR EM ESPERA";
+      pill.textContent = d.magpie_server_ready ? "MAGPIE SERVER ON" : "VRAM LIVRE (IDLE)";
       pill.classList.toggle("loading", !d.magpie_server_ready);
     } catch (_) {}
   }
   pollSystem();
   setInterval(pollSystem, 2000);
+
+  $("free-vram-btn").addEventListener("click", async () => {
+    $("free-vram-btn").disabled = true;
+    try {
+      const r = await fetch("/api/system/free-vram", { method: "POST" });
+      const d = await r.json();
+      if (!r.ok) {
+        $("form-error").textContent = d.detail || "Não foi possível liberar VRAM agora.";
+      } else {
+        $("form-error").textContent = "";
+        $("np-sub").textContent = "VRAM do servidor Magpie/NMT liberada.";
+      }
+      setTimeout(pollSystem, 1500);
+    } catch (_) {
+      $("form-error").textContent = "Falha de conexão ao liberar VRAM.";
+    } finally {
+      setTimeout(() => { $("free-vram-btn").disabled = false; }, 1500);
+    }
+  });
 
   // --- File selection ---
   const dropzone = $("dropzone");
@@ -323,10 +346,107 @@
       card.classList.add("active");
       state.engine = card.dataset.engine;
       const isCb = state.engine === "chatterbox";
+      const isOmni = state.engine === "omnivoice";
       $("cb-options").hidden = !isCb;
-      $("magpie-voice-box").hidden = isCb;
+      $("omni-options").hidden = !isOmni;
+      $("magpie-voice-box").hidden = state.engine !== "magpie";
     });
   });
+  function currentProfile() {
+    return state.profiles.find((p) => p.id === state.profileId) || state.profiles[0] || null;
+  }
+
+  function renderProfileDetail() {
+    const p = currentProfile();
+    if (!p) return;
+    state.profileId = p.id;
+    $("profile-desc").textContent = p.description || "";
+    const isDesign = p.kind === "design";
+    const isClone = p.kind === "clone";
+    $("profile-instruct-box").hidden = !isDesign;
+    if (isDesign) $("profile-instruct").value = p.instruct || "";
+    $("profile-ref-box").hidden = !isClone;
+    if (isClone) $("profile-ref-text").textContent = p.ref_text || "(transcrição carregada do servidor)";
+    $("delete-profile-btn").hidden = Boolean(p.builtin);
+  }
+
+  async function loadVoiceProfiles(preferId) {
+    try {
+      const r = await fetch("/api/voice-profiles");
+      const d = await r.json();
+      state.profiles = d.profiles || [];
+      const sel = $("omni-profile-select");
+      sel.innerHTML = "";
+      const groups = [
+        { label: "Clonagem — sotaque brasileiro estável (recomendado)", filter: (p) => p.kind === "clone" && p.builtin },
+        { label: "Meus perfis de clonagem", filter: (p) => p.kind === "clone" && !p.builtin },
+        { label: "Voice Design — perfis por descrição (instruct)", filter: (p) => p.kind === "design" },
+        { label: "Voz automática (auto voice)", filter: (p) => p.kind === "auto" },
+      ];
+      for (const g of groups) {
+        const items = state.profiles.filter(g.filter);
+        if (!items.length) continue;
+        const og = document.createElement("optgroup");
+        og.label = g.label;
+        for (const p of items) {
+          const opt = document.createElement("option");
+          opt.value = p.id;
+          opt.textContent = p.name + (p.kind === "clone" ? " · Clone BR" : p.kind === "design" ? " · Descrição" : " · Auto");
+          og.appendChild(opt);
+        }
+        sel.appendChild(og);
+      }
+      const wanted = preferId || state.profileId;
+      state.profileId = state.profiles.some((p) => p.id === wanted) ? wanted : (state.profiles[0]?.id || "sofia_natural");
+      sel.value = state.profileId;
+      renderProfileDetail();
+    } catch (_) {}
+  }
+
+  $("omni-profile-select").addEventListener("change", (e) => {
+    state.profileId = e.target.value;
+    renderProfileDetail();
+  });
+
+  $("create-profile-btn").addEventListener("click", async () => {
+    const name = $("new-profile-name").value.trim();
+    const file = $("new-profile-audio").files[0];
+    $("profile-status").textContent = "";
+    if (!name || !file) {
+      $("profile-status").textContent = "Informe um nome e um arquivo de áudio.";
+      return;
+    }
+    $("create-profile-btn").disabled = true;
+    $("profile-status").textContent = "Transcrevendo com Parakeet ASR e criando perfil...";
+    try {
+      const fd = new FormData();
+      fd.append("name", name);
+      fd.append("audio", file);
+      const r = await fetch("/api/voice-profiles", { method: "POST", body: fd });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "Falha ao criar perfil");
+      $("new-profile-name").value = "";
+      $("new-profile-audio").value = "";
+      await loadVoiceProfiles(d.id);
+      $("profile-status").textContent = `Perfil "${d.name}" criado e selecionado!`;
+    } catch (err) {
+      $("profile-status").textContent = err.message;
+    } finally {
+      $("create-profile-btn").disabled = false;
+    }
+  });
+
+  $("delete-profile-btn").addEventListener("click", async () => {
+    const p = currentProfile();
+    if (!p || p.builtin) return;
+    try {
+      await fetch(`/api/voice-profiles/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+      await loadVoiceProfiles("sofia_natural");
+      $("profile-status").textContent = `Perfil "${p.name}" removido.`;
+    } catch (_) {}
+  });
+
+  loadVoiceProfiles();
   document.querySelectorAll(".pill[data-voice]").forEach((p) => {
     p.addEventListener("click", () => {
       document.querySelectorAll(".pill[data-voice]").forEach((x) => x.classList.remove("active"));
@@ -350,6 +470,7 @@
     fd.append("file", state.file);
     fd.append("engine", state.engine);
     fd.append("voice", state.voice);
+    fd.append("profile_id", state.profileId || "sofia_natural");
     fd.append("lang_mode", document.querySelector('input[name="lang"]:checked').value);
     const sp = $("start-page").value.trim();
     const ep = $("end-page").value.trim();
@@ -358,7 +479,14 @@
     fd.append("exaggeration", $("cb-exag").value);
     fd.append("cfg_weight", "0.5");
     fd.append("precision", $("cb-precision").value);
-    if ($("ref-audio-input").files[0]) fd.append("ref_audio", $("ref-audio-input").files[0]);
+    fd.append("sample_rate", state.engine === "omnivoice" ? $("sample-rate").value : $("cb-sample-rate").value);
+    fd.append("num_steps", $("omni-steps").value);
+    fd.append("use_sr", $("use-sr").checked ? "true" : "false");
+    fd.append("instruct", $("profile-instruct").value);
+    fd.append("prosody_mode", $("prosody-mode").value);
+    if (state.engine === "chatterbox" && $("ref-audio-input").files[0]) {
+      fd.append("ref_audio", $("ref-audio-input").files[0]);
+    }
 
     $("start-btn").disabled = true;
     try {
@@ -394,10 +522,16 @@
     } catch (_) {}
   });
 
+  function list_reset_cards() {
+    const list = $("segments-list");
+    list.innerHTML = `<div class="empty-state" id="empty-state"><div class="empty-pulse"></div><p>Carregando trechos...</p></div>`;
+  }
+
   function acceptJob(job, resetAudio) {
     state.job = job;
     if (resetAudio) {
       state.lastSegSignature = "";
+      list_reset_cards();
       audioEl.pause();
       audioEl.removeAttribute("src");
       audioEl.load();
@@ -414,7 +548,9 @@
     const nodes = { pdf: "off", lang: "off", translate: "off", synthesize: "off" };
     if (job.stage === "translating") {
       nodes.pdf = "done"; nodes.lang = "done"; nodes.translate = "active";
-    } else if (job.stage === "synthesizing") {
+    } else if (job.stage === "transcribing_ref") {
+      nodes.pdf = "done"; nodes.lang = "active";
+    } else if (job.stage === "synthesizing" || job.stage === "super_resolving" || job.stage === "starting_engine" || job.stage === "freeing_vram") {
       nodes.pdf = "done"; nodes.lang = "done";
       nodes.translate = "done";
       nodes.synthesize = "active";
@@ -430,44 +566,72 @@
     });
   }
 
+  // Pause sibling native segment players when one starts playing
+  document.addEventListener("play", (e) => {
+    if (e.target && e.target.tagName === "AUDIO") {
+      document.querySelectorAll("audio").forEach((other) => {
+        if (other !== e.target && !other.paused) other.pause();
+      });
+      highlightPlayingCard();
+    }
+  }, true);
+
   function renderSegments(segs) {
     const list = $("segments-list");
-    const sig = segs.map((s) => `${s.status}:${s.audio_url ? 1 : 0}:${(s.text_ptbr || "").length}`).join("|");
-    if (sig === state.lastSegSignature) return;
-    state.lastSegSignature = sig;
+    const existingIdxs = new Set(segs.map((s) => s.index));
 
     $("empty-state") && $("empty-state").remove();
     segs.forEach((s) => {
+      const cardSig = `${s.status}|${s.audio_url || ""}|${(s.text_ptbr || "").length}|${s.gen_s || ""}|${s.t3_tok_s || ""}|${s.breaths || 0}`;
       let card = list.querySelector(`.seg-card[data-seg-idx="${s.index}"]`);
       if (!card) {
         card = document.createElement("div");
         card.dataset.segIdx = String(s.index);
         card.className = "seg-card" + (s.is_heading ? " is-heading" : "");
-        list.appendChild(card);
+        // Insert in order without touching existing cards
+        const nextCard = Array.from(list.querySelectorAll(".seg-card"))
+          .find((el) => Number(el.dataset.segIdx) > s.index);
+        if (nextCard) list.insertBefore(card, nextCard);
+        else list.appendChild(card);
       }
+      // Never rebuild an unchanged card: avoids destroying native audio or click targets mid-click.
+      if (card.dataset.renderSig === cardSig) return;
+      card.dataset.renderSig = cardSig;
+
       const stClass = `st-${s.status}`;
       const metaParts = [];
       if (s.audio_s) metaParts.push(`${s.audio_s.toFixed(1)}s áudio`);
       if (s.gen_s) metaParts.push(`${s.gen_s.toFixed(1)}s TTS`);
       if (s.rtfx) metaParts.push(`${s.rtfx}x RT`);
       if (s.t3_tok_s) metaParts.push(`T3 ${s.t3_tok_s} tok/s`);
+      if (s.breaths) metaParts.push(`${s.breaths} respiro(s)`);
       const origHtml = s.needs_translation && s.text_ptbr ? `<p class="seg-text orig">EN: ${escapeHtml(s.orig_text)}</p>` : "";
+      const audioHtml = s.audio_url
+        ? `<div class="seg-audio-wrap"><audio class="seg-native-audio" controls preload="metadata" src="${s.audio_url}"></audio></div>`
+        : "";
       card.innerHTML = `
         <div class="seg-top">
           <span class="seg-id">${s.is_heading ? "◆ CAPÍTULO" : "TRECHO #" + (s.index + 1)}</span>
           <span class="seg-chap">pág./seção ${s.page}${s.chapter && !s.is_heading ? " · " + escapeHtml(s.chapter) : ""}</span>
           <span class="seg-status ${stClass}">${statusLabels[s.status] || s.status}</span>
-          ${s.audio_url ? `<button type="button" class="seg-play-btn">▶ Ouvir</button>` : ""}
           ${metaParts.length ? `<span class="seg-meta">${metaParts.join(" · ")}</span>` : ""}
         </div>
         ${origHtml}
         <p class="seg-text pt">${escapeHtml(s.text_ptbr || s.orig_text)}</p>
+        ${audioHtml}
       `;
-      const btn = card.querySelector(".seg-play-btn");
-      if (btn) btn.addEventListener("click", () => {
-        state.playMode = "segment";
-        playSegment(s.index);
+      card.querySelectorAll("audio").forEach((a) => {
+        a.addEventListener("play", () => {
+          state.currentSegmentIndex = s.index;
+          $("np-title").textContent = `Trecho #${s.index + 1} · ${s.chapter || state.job?.filename || ""}`;
+          $("np-sub").textContent = "Reproduzindo trecho selecionado";
+          highlightPlayingCard();
+        });
       });
+    });
+
+    list.querySelectorAll(".seg-card").forEach((el) => {
+      if (!existingIdxs.has(Number(el.dataset.segIdx))) el.remove();
     });
     highlightPlayingCard();
   }
