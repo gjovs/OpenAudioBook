@@ -313,8 +313,8 @@
     $("range-unit-from").textContent = labelText;
     $("range-unit-to").textContent = labelText;
     $("range-hint").textContent = isEpub
-      ? "Índices, bibliografia e sumário são pulados automaticamente. Seções contam capítulos/seções narráveis (1..N)."
-      : "Opcional — deixe vazio para converter o livro inteiro";
+      ? "Índices, bibliografia e sumário são pulados automaticamente. Seções contam capítulos/seções narráveis (1..N). Preencher 'Da seção' manual sobrepõe o pulo automático."
+      : "Opcional — deixe vazio para converter o livro inteiro (ou a partir do fim do front matter detectado).";
     $("start-btn").disabled = false;
   }
 
@@ -582,6 +582,7 @@
     const ep = $("end-page").value.trim();
     if (sp) fd.append("start_page", sp);
     if (ep) fd.append("end_page", ep);
+    fd.append("skip_front_matter", $("skip-front-matter").checked ? "true" : "false");
     fd.append("exaggeration", $("cb-exag").value);
     fd.append("cfg_weight", "0.5");
     fd.append("precision", $("cb-precision").value);
@@ -902,7 +903,10 @@
     const stLabel = $("stage-label");
     stLabel.classList.toggle("error", job.status === "failed");
     stLabel.textContent = job.error ? `${job.stage_label}: ${job.error}` : (job.stage_label || job.status);
-    if ($("sub-progress")) $("sub-progress").textContent = `Traduzidos: ${job.progress.translated}/${job.progress.total} · Com áudio: ${job.progress.done}/${job.progress.total}`;
+    if ($("sub-progress")) {
+      const fmNote = job.pages && job.pages.front_matter_skipped ? ` · Início pulado: ${job.pages.front_matter_skipped} ${job.pages.unit_label}(s) (front matter)` : "";
+      $("sub-progress").textContent = `Traduzidos: ${job.progress.translated}/${job.progress.total} · Com áudio: ${job.progress.done}/${job.progress.total}${fmNote}`;
+    }
     $("progress-pct").textContent = `${job.progress.pct}%`;
     $("progress-fill").style.width = `${job.progress.pct}%`;
     $("m-done").textContent = `${job.progress.done} / ${job.progress.total}`;

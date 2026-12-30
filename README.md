@@ -48,6 +48,7 @@ Testado também com um EPUB comercial real (Penguin — *Five Billion Years of S
 - **Une drop caps** (`<span>O</span>n` vira `"On"`, não `"O n"`).
 - **Pula sumário (`TOC`), índice remissivo (`Index`) e bibliografia (`Biblio`)** — não lê centenas de entradas de índice.
 - Permite escolher **intervalo de seções** (ex.: gerar só as seções 4 a 10 primeiro).
+- **Pulo automático de front matter** (ligado por padrão, pode ser desmarcado na UI): no EPUB usa primeiro o marco editorial oficial `guide` (`type: text` / "Start") e cai para heurística de copyright/dedicatória/sumário se o livro não tiver marco. No PDF, analisa as primeiras 15 páginas com PyMuPDF e pula folha de rosto, copyright/ISBN, sumário e dedicatória, parando em `Chapter 1`/`Capítulo 1`/prólogo ou no primeiro texto corrido substancial. Preencher "Da página/seção" manual sobrepõe o pulo automático. O total pulado aparece no HUD (`sub-progress`) e em `job.pages.front_matter_skipped`.
 
 ---
 
@@ -315,7 +316,7 @@ Variáveis de ambiente úteis:
 | `GET /api/voice-profiles` | Lista perfis (`profiles`) e grupos de tokens de `instruct` válidos (`instruct_groups`) |
 | `POST /api/voice-profiles` | Cria perfil de clonagem personalizado (`name` + arquivo `audio`, transcrito via Parakeet ASR; retorna 201) |
 | `DELETE /api/voice-profiles/{id}` | Remove um perfil personalizado (perfis built-in não são removíveis) |
-| `POST /api/jobs` | `multipart/form-data`: `file`, `engine` (`omnivoice`/`chatterbox`/`magpie`), `profile_id`, `prosody_mode` (`off`/`subtle`/`moderado`), `sample_rate` (≥44100), `num_steps` (16/32), `use_sr` (bool), `keep_warm` (bool), `instruct` (opcional p/ design), `lang_mode` (`auto`/`en`/`pt`), `start_page`, `end_page`, `voice` (Magpie), `ref_audio` (inline p/ Chatterbox) |
+| `POST /api/jobs` | `multipart/form-data`: `file`, `engine` (`omnivoice`/`chatterbox`/`magpie`), `profile_id`, `prosody_mode` (`off`/`subtle`/`moderado`), `sample_rate` (≥44100), `num_steps` (16/32), `use_sr` (bool), `keep_warm` (bool), `instruct` (opcional p/ design), `lang_mode` (`auto`/`en`/`pt`), `start_page`, `end_page`, `skip_front_matter` (bool, default `true`), `voice` (Magpie), `ref_audio` (inline p/ Chatterbox) |
 | `GET /api/jobs` / `GET /api/jobs/{id}` | Lista / detalhe do job (inclui `progress.translated`, `progress.done`, `started_ts`, `stats.breaths_added`, `stats.effective_rtfx`) |
 | `POST /api/jobs/{id}/cancel` | Cancela job específico |
 | `GET /api/jobs/{id}/download` | Baixa `audiobook.wav` completo masterizado |

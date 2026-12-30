@@ -181,6 +181,7 @@ def create_job(
     profile_id: str = "sofia_natural",
     prosody_mode: str = "subtle",
     keep_warm: bool = False,
+    skip_front_matter: bool = True,
 ) -> dict:
     ext = Path(filename).suffix.lower()
     if ext not in SUPPORTED_EXTS:
@@ -198,7 +199,13 @@ def create_job(
         ref_path.write_bytes(ref_audio_bytes)
         ref_wav = str(ref_path)
 
-    chunks, doc_meta = extract_segments(source_path, ext, start_page, end_page)
+    chunks, doc_meta = extract_segments(source_path, ext, start_page, end_page, skip_front_matter=skip_front_matter)
+    fm_skipped = int(doc_meta.get("front_matter_skipped") or 0)
+    if fm_skipped:
+        print(f"[front-matter] {filename}: {fm_skipped} {doc_meta['unit_label']}(s) inicial(is) puladas — {doc_meta.get('front_matter_reason')} — início em {doc_meta['from']}", flush=True)
+    queue_label = "Na fila de processamento"
+    if fm_skipped:
+        queue_label = f"Na fila · {fm_skipped} {doc_meta['unit_label']}(s) genérica(s) pulada(s) — começando em {doc_meta['unit_label']} {doc_meta['from']}"
 
     segments = []
     for idx, c in enumerate(chunks):
@@ -225,7 +232,7 @@ def create_job(
         "format": ext.lstrip("."),
         "status": "queued",
         "stage": "queued",
-        "stage_label": "Na fila de processamento",
+        "stage_label": queue_label,
         "engine": engine,
         "voice": voice,
         "lang_mode": lang_mode,
@@ -246,6 +253,8 @@ def create_job(
             "to": doc_meta["to"],
             "total_units": doc_meta["total_units"],
             "unit_label": doc_meta["unit_label"],
+            "front_matter_skipped": fm_skipped,
+            "front_matter_reason": doc_meta.get("front_matter_reason", ""),
         },
         "created_at": _now(),
         "created_ts": time.time(),

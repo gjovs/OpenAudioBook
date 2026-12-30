@@ -126,6 +126,7 @@ async def create_job_endpoint(
     profile_id: str = Form("sofia_natural"),
     prosody_mode: str = Form("subtle"),
     keep_warm: bool = Form(False),
+    skip_front_matter: bool = Form(True),
     ref_audio: UploadFile | None = File(None),
 ):
     if engine not in ("magpie", "chatterbox", "omnivoice"):
@@ -185,6 +186,7 @@ async def create_job_endpoint(
             profile_id=profile_id,
             prosody_mode=prosody_mode,
             keep_warm=keep_warm,
+            skip_front_matter=skip_front_matter,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Erro ao processar PDF: {e}") from e

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OpenAudioBook · Neural PDF/EPUB to pt-BR Voice</title>
-  <link rel="stylesheet" href="/static/style.css?v=8" />
+  <link rel="stylesheet" href="/static/style.css?v=9" />
 </head>
 <body>
   <canvas id="neural-canvas" aria-hidden="true"></canvas>
@@ -87,6 +87,10 @@
           <label>Da <span id="range-unit-from">página</span> <input type="number" id="start-page" min="1" placeholder="1" /></label>
           <label>Até a <span id="range-unit-to">página</span> <input type="number" id="end-page" min="1" placeholder="fim" /></label>
           <span class="hint" id="range-hint">Opcional — deixe vazio para o livro inteiro</span>
+          <label class="sr-check fm-check">
+            <input type="checkbox" id="skip-front-matter" checked />
+            <span>Pular início genérico (capa, copyright, sumário, dedicatória) e começar direto na narrativa</span>
+          </label>
         </div>
 
         <div class="control-group">
@@ -364,6 +368,6 @@
     </footer>
   </div>
 
-  <script src="/static/app.js?v=8"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>

@@ -4,8 +4,10 @@ Produces clean sentence-aligned segments with separate chapter-heading segments
 (so headings are narrated cleanly, get longer pauses, and never glue onto body text).
 """
 
+import posixpath
 import re
 from pathlib import Path
+from urllib.parse import unquote
 
 import ebooklib
 import ebooklib.epub as epub
@@ -204,10 +206,57 @@ def blocks_to_segments(blocks: list[dict], page_num: int, unit_label: str, targe
     return segments
 
 
-def _pdf_to_segments(path: Path, start_page: int | None, end_page: int | None, tw: int, mw: int, mc: int):
+FRONT_COPYRIGHT_RE = re.compile(
+    r"(published by|copyright\b|©|\ball rights reserved\b|\bisbn\b|library of congress|"
+    r"todos os direitos reservados|direitos autorais|ficha catalogr[aá]fica|"
+    r"cataloging-in-publication|printed in the united states|todos os direitos reservados)",
+    re.IGNORECASE,
+)
+FRONT_TOC_HINT_RE = re.compile(r"^\s*(table of contents|contents|sum[aá]rio)\b", re.IGNORECASE | re.MULTILINE)
+MAIN_START_RE = re.compile(
+    r"(chapter\s+(?:1|one|i)\b|cap[ií]tulo\s+(?:1|um|i)\b|prologue\b|pr[oó]logo\b|"
+    r"\bintroduction\b|introdu[çc][ãa]o\b|part\s+(?:one|i)\b|parte\s+(?:um|i)\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_copyright_page(text: str, words: int) -> bool:
+    return words <= 900 and bool(FRONT_COPYRIGHT_RE.search(text))
+
+
+def _is_toc_page(text: str) -> bool:
+    words = len(text.split())
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(re.findall(r"\.{3,}\s*\d+\s*$", text, re.M)) >= 4:
+        return True
+    if FRONT_TOC_HINT_RE.search(text[:160]) and len(lines) >= 5:
+        return True
+    ch_lines = [ln for ln in lines if re.match(r"^(chapter|cap[ií]tulo|part|parte|prologue|pr[oó]logo)\b", ln, re.I)]
+    if len(ch_lines) >= 5 and words < 800 and sum(len(ln.split()) for ln in ch_lines) / len(ch_lines) < 14:
+        return True
+    return False
+
+
+def _detect_pdf_front_matter_start(page_texts: list[str]) -> int:
+    for i, raw in enumerate(page_texts[:15], 1):
+        text = " ".join(raw.split())
+        words = len(text.split())
+        if _is_copyright_page(raw, words) or _is_toc_page(raw):
+            continue
+        if MAIN_START_RE.search(text[:260]):
+            return i
+        if words < 65:
+            continue
+        return i
+    return 1
+
+
+def _pdf_to_segments(path: Path, start_page: int | None, end_page: int | None, tw: int, mw: int, mc: int, skip_front_matter: bool = True):
     with pymupdf.open(str(path)) as doc:
         total_pages = doc.page_count
-    s = max(1, start_page or 1)
+        page_texts = [doc[i].get_text("text") for i in range(min(15, total_pages))] if skip_front_matter and not start_page else []
+    detected_start = _detect_pdf_front_matter_start(page_texts) if page_texts else 1
+    s = max(1, start_page) if start_page else max(1, detected_start)
     e = min(total_pages, end_page or total_pages)
     if s > e:
         raise ValueError(f"Intervalo de páginas inválido ({s}-{e}) para PDF com {total_pages} páginas.")
@@ -219,7 +268,15 @@ def _pdf_to_segments(path: Path, start_page: int | None, end_page: int | None, t
         md_text = ch.get("text", "") or ""
         blocks = markdown_to_blocks(md_text)
         segments.extend(blocks_to_segments(blocks, pno, "página", tw, mw, mc))
-    return segments, {"total_units": total_pages, "from": s, "to": e, "unit_label": "página"}
+    fm_skipped = s - 1 if s > 1 else 0
+    return segments, {
+        "total_units": total_pages,
+        "from": s,
+        "to": e,
+        "unit_label": "página",
+        "front_matter_skipped": fm_skipped,
+        "front_matter_reason": ("front matter pulado automaticamente (copyright/sumário/folha de rosto)" if fm_skipped and not start_page else ("intervalo manual" if s > 1 else "")),
+    }
 
 
 SKIP_EPUB_CLASS_RE = re.compile(r"toc|contents|index|biblio|footnote-ref", re.IGNORECASE)
@@ -268,9 +325,45 @@ def _epub_doc_blocks(item) -> list[dict]:
     return blocks
 
 
-def _epub_to_segments(path: Path, tw: int, mw: int, mc: int, start_page: int | None, end_page: int | None):
+def _epub_guide_start(book, docs_files: list[str]) -> tuple[int | None, str]:
+    by_norm: dict[str, int] = {}
+    for idx, fn in enumerate(docs_files, 1):
+        norm = posixpath.normpath(unquote(fn or "").replace("\\", "/")).lstrip("./").lower()
+        by_norm[norm] = idx
+        by_norm.setdefault("base:" + norm.rsplit("/", 1)[-1], idx)
+    for ref in book.guide or []:
+        rtype = str(ref.get("type", "")).lower()
+        if rtype not in ("text", "bodymatter", "start"):
+            continue
+        href = unquote((ref.get("href") or "").split("#")[0]).replace("\\", "/").lower()
+        norm = posixpath.normpath(href).lstrip("./")
+        found = by_norm.get(norm) or by_norm.get("base:" + norm.rsplit("/", 1)[-1])
+        if found:
+            return found, f"marco editorial do EPUB ({ref.get('title') or rtype})"
+    return None, ""
+
+
+def _detect_epub_front_matter_start(docs_blocks: list[list[dict]]) -> int:
+    for i, blocks in enumerate(docs_blocks[:12], 1):
+        joined_nl = "\n".join(b["text"] for b in blocks)
+        words = len(joined_nl.split())
+        headings_txt = " ".join(b["text"] for b in blocks if b["kind"] == "heading")
+        if _is_copyright_page(joined_nl, words) or _is_toc_page(joined_nl):
+            continue
+        if MAIN_START_RE.search(headings_txt) or MAIN_START_RE.search(joined_nl[:250]):
+            return i
+        if any(b["kind"] == "body" and len(b["text"].split()) >= 28 for b in blocks):
+            return i
+        if words <= 90:
+            continue
+        return i
+    return 1
+
+
+def _epub_to_segments(path: Path, tw: int, mw: int, mc: int, start_page: int | None, end_page: int | None, skip_front_matter: bool = True):
     book = epub.read_epub(str(path))
     docs_blocks = []
+    docs_files = []
     for idref, _ in book.spine:
         item = book.get_item_with_id(idref)
         if item is None or item.get_type() != ebooklib.ITEM_DOCUMENT:
@@ -280,9 +373,16 @@ def _epub_to_segments(path: Path, tw: int, mw: int, mc: int, start_page: int | N
         blocks = _epub_doc_blocks(item)
         if blocks:
             docs_blocks.append(blocks)
+            docs_files.append(item.file_name or "")
 
     total = len(docs_blocks)
-    s = max(1, start_page or 1)
+    auto_start, reason = (1, "")
+    if skip_front_matter and not start_page and total:
+        g_start, g_reason = _epub_guide_start(book, docs_files)
+        auto_start = g_start or _detect_epub_front_matter_start(docs_blocks)
+        reason = g_reason if g_start else ("front matter pulado automaticamente (copyright/sumário/dedicatória)" if auto_start > 1 else "")
+
+    s = max(1, start_page) if start_page else max(1, auto_start)
     e = min(total, end_page or total)
     if s > e:
         raise ValueError(f"Intervalo de seções inválido ({s}-{e}) para EPUB com {total} seções narráveis.")
@@ -299,7 +399,15 @@ def _epub_to_segments(path: Path, tw: int, mw: int, mc: int, start_page: int | N
 
     if not segments:
         raise ValueError("Nenhum texto narrável encontrado no intervalo de seções do EPUB.")
-    return segments, {"total_units": total, "from": s, "to": e, "unit_label": "seção"}
+    fm_skipped = s - 1 if s > 1 else 0
+    return segments, {
+        "total_units": total,
+        "from": s,
+        "to": e,
+        "unit_label": "seção",
+        "front_matter_skipped": fm_skipped,
+        "front_matter_reason": (reason or f"começando na seção {s}") if fm_skipped else "",
+    }
 
 
 def _text_md_to_segments(path: Path, ext: str, tw: int, mw: int, mc: int):
@@ -316,13 +424,13 @@ def _text_md_to_segments(path: Path, ext: str, tw: int, mw: int, mc: int):
     return segments, {"total_units": 1, "from": 1, "to": 1, "unit_label": "seção"}
 
 
-def extract_segments(path: Path, ext: str, start_page: int | None = None, end_page: int | None = None, target_words: int = 80, max_words: int = 105, max_chars: int = 480) -> tuple[list[dict], dict]:
+def extract_segments(path: Path, ext: str, start_page: int | None = None, end_page: int | None = None, target_words: int = 80, max_words: int = 105, max_chars: int = 480, skip_front_matter: bool = True) -> tuple[list[dict], dict]:
     ext = ext.lower()
     tw, mw, mc = target_words, max_words, max_chars
     if ext == ".pdf":
-        segments, meta = _pdf_to_segments(path, start_page, end_page, tw, mw, mc)
+        segments, meta = _pdf_to_segments(path, start_page, end_page, tw, mw, mc, skip_front_matter)
     elif ext == ".epub":
-        segments, meta = _epub_to_segments(path, tw, mw, mc, start_page, end_page)
+        segments, meta = _epub_to_segments(path, tw, mw, mc, start_page, end_page, skip_front_matter)
     elif ext in SUPPORTED_EXTS:
         segments, meta = _text_md_to_segments(path, ext, tw, mw, mc)
     else:
