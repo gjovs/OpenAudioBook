@@ -1,168 +1,251 @@
 # OpenAudioBook
 
-**Converta livros (PDF, EPUB, Markdown ou TXT) em audiobooks locais em voz feminina brasileira (pt-BR), com tradução automática EN → pt-BR quando necessário, rodando 100% na sua GPU NVIDIA.**
+**Converta livros (PDF, EPUB, Markdown ou TXT) em audiobooks locais em voz feminina brasileira (pt-BR), com tradução automática EN → pt-BR quando necessário, perfis de voz, respiros sutis naturais, masterização sem picos e WAV final em pelo menos 44,1 kHz — tudo na sua GPU NVIDIA.**
 
-> Local-only, zero cloud, zero Docker. Testado de ponta a ponta numa **NVIDIA GeForce RTX 2060 (6 GB VRAM, Turing sm_75)** com Windows 11.
+> Local-only, zero cloud, zero Docker. Testado de ponta a ponta numa **NVIDIA GeForce RTX 2060 (6 GB VRAM, Turing sm_75)** e Intel Core i5-10400 com Windows 11.
 
-[![Python 3.12](https://img.shields.io/badge/Python-3.12-00f5ff?logo=python&logoColor=black)](#bootstrap)
-[![CUDA](https://img.shields.io/badge/CUDA-Native%20C%2B%2B%20%2B%20PyTorch-76b900?logo=nvidia&logoColor=black)](#modelos-usados)
+[![Python 3.12](https://img.shields.io/badge/Python-3.12-00f5ff?logo=python&logoColor=black)](#bootstrap-e-como-rodar)
+[![CUDA](https://img.shields.io/badge/CUDA-Runtime%20C%2B%2B%20nativo-76b900?logo=nvidia&logoColor=black)](#modelos-usados)
 [![License: MIT](https://img.shields.io/badge/Code-MIT-blue.svg)](LICENSE)
+
+> **Nota importante de licença de modelo:** o motor padrão de voz **OmniVoice** tem pesos distribuídos sob **CC-BY-NC (uso NÃO comercial)**, por restrições de dados de treino do autor (veja [Licenças](#licenças)). Para audiobooks de uso pessoal, estudo e testes locais ele é excelente. Se você precisa de áudio para **uso comercial**, use os motores com licença comercial permitida do app: **Chatterbox pt-BR (MIT)** ou **Magpie (NVIDIA Open Model License — o modelo permite uso comercial)**.
 
 ---
 
 ## Sumário
 
 - [Por que EPUB e PDF → Markdown?](#por-que-epub-e-pdf--markdown)
-- [Arquitetura e fluxo](#arquitetura-e-fluxo)
+- [Motores de voz e arquitetura](#motores-de-voz-e-arquitetura)
+- [Perfis de voz (clone BR, Voice Design e auto voice)](#perfis-de-voz-clone-br-voice-design-e-auto-voice)
+- [Respiros sutis e pausas por pontuação (prosódia humana)](#respiros-sutis-e-pausas-por-pontuação-prosódia-humana)
+- [Masterização sem spikes e saída em pelo menos 44,1 kHz](#masterização-sem-spikes-e-saída-em-pelo-menos-441-khz)
 - [Modelos usados](#modelos-usados)
-- [Inferência rápida e sem CPU↔GPU swapping (otimizações NVIDIA)](#inferência-rápida-e-sem-cpugpu-swapping-otimizações-nvidia)
+- [Inferência, VRAM, streaming e cancelamento (otimizações medidas)](#inferência-vram-streaming-e-cancelamento-otimizações-medidas)
 - [Benchmarks medidos na RTX 2060](#benchmarks-medidos-na-rtx-2060)
 - [Bootstrap e como rodar](#bootstrap-e-como-rodar)
 - [Uso pela interface e API REST](#uso-pela-interface-e-api-rest)
 - [Testes e benchmark reproduzível](#testes-e-benchmark-reproduzível)
-- [Limitações conhecidas, licenças e privacidade](#limitações-conhecidas-licenças-e-privacidade)
+- [Licenças e privacidade](#licenças-e-privacidade)
 
 ---
 
 ## Por que EPUB e PDF → Markdown?
 
-Se você também tiver o livro em **EPUB**, **EPUB é o melhor formato de origem**. O EPUB guarda estrutura semântica (capítulos, títulos, parágrafos) sem cabeçalhos/rodapés repetidos, número de página a cada linha ou hifenização de quebra de linha.
+Quando você tem **EPUB**, ele costuma ser a melhor fonte: guarda capítulos e parágrafos estruturados, sem cabeçalho/rodapé repetido e número de página quebrado a cada linha.
 
-Para livros em **PDF**, extração simples de texto (`get_text`) mistura colunas, cabeçalhos e junta o título do capítulo grudado na primeira frase do parágrafo (ruim para entonação do TTS). Por isso o OpenAudioBook converte **PDF → Markdown com layout awareness (`pymupdf4llm`)**:
+Para **PDF**, extração simples de texto junta títulos com parágrafos e traz hifenização quebrada. Por isso o app converte **PDF → Markdown com layout awareness (`pymupdf4llm`)**:
 
-- Títulos viram `# Capítulo ...` e são detectados separadamente do corpo.
-- Marcas de formatação (`**negrito**`, links, imagens, itens de sumário) são limpas antes de traduzir/narrar.
-- Cada título de capítulo vira um **segmento próprio** com ponto final e uma **pausa maior (0,65 s)** no áudio final — ele é traduzido e narrado como título de capítulo deve ser, sem virar `#` falado nem colar na frase seguinte.
-- Parágrafos são reunidos em trechos alinhados por frase (~80 palavras alvo, máximo ~105 palavras / 480 caracteres), preservando `.` `?` `!` e vírgulas — pontuação é o que dá ritmo e prosódia à síntese vocal.
+- Títulos viram `# Capítulo ...` e viram **segmentos próprios de título**, narrados com ponto final e pausa própria — nunca lidos como `#` nem grudados na frase seguinte.
+- Remove negrito/markdown, links, imagens e marcadores antes de traduzir e sintetizar.
+- Cada parágrafo é preservado (com flag `para_break_before`) e dividido em segmentos alinhados por frase (~80 palavras alvo, até ~105 palavras / 480 caracteres), mantendo `.`, `?`, `!` e vírgulas para prosódia.
 
-### Tratamento especial para EPUBs comerciais
+### Leitor EPUB para livros comerciais
 
-Testamos também um EPUB comercial real (Penguin) para validar o leitor. O carregador EPUB do projeto:
+Testado também com um EPUB comercial real (Penguin — *Five Billion Years of Solitude*, Lee Billings):
 
-- Lê os itens do `spine` na ordem do livro (`ebooklib`) e limpa HTML com `BeautifulSoup`/`lxml`.
-- Reconhece capítulos por tags `h1`–`h4` **ou** por classes típicas de editora (`...Chapter-Title`, `ChapterTitle`, etc.), não apenas `<h1>`.
-- **Une drop caps** corretamente (`<span>O</span>n a hillside` vira `"On a hillside"`, e não `"O n a hillside"`, usando `get_text()` sem separador entre spans inline).
-- **Pula sumário (`TOC`), índice remissivo (`Index`), bibliografia (`Biblio`) e navegação** — você não quer ouvir 750 linhas de índice no audiobook.
-- Permite escolher **intervalo de seções** (ex.: seções 4 a 6) para testar ou gerar capítulos específicos sem converter o livro inteiro de uma vez.
+- Lê `spine` na ordem do livro (`ebooklib`) e limpa HTML com `BeautifulSoup`/`lxml`.
+- Reconhece títulos por `h1`–`h4` ou classes de editora (`...Chapter-Title`, etc.).
+- **Une drop caps** (`<span>O</span>n` vira `"On"`, não `"O n"`).
+- **Pula sumário (`TOC`), índice remissivo (`Index`) e bibliografia (`Biblio`)** — não lê centenas de entradas de índice.
+- Permite escolher **intervalo de seções** (ex.: gerar só as seções 4 a 10 primeiro).
 
 ---
 
-## Arquitetura e fluxo
+## Motores de voz e arquitetura
 
 ```mermaid
 flowchart LR
     A["PDF / EPUB / MD / TXT"] --> B{"PDF?"}
     B -- sim --> C["pymupdf4llm<br/>PDF → Markdown por página"]
-    B -- não --> D["Parser EPUB / MD / TXT<br/>limpeza HTML/MD e capítulos"]
-    C --> E["Segmentos alinhados por frase<br/>+ títulos de capítulo separados"]
+    B -- não --> D["EPUB / MD / TXT<br/>limpeza HTML/MD e capítulos"]
+    C --> E["Segmentos por parágrafo/frase<br/>+ títulos separados"]
     D --> E
-    E --> F{"Detector de idioma<br/>por trecho"}
-    F -- EN / precisa traduzir --> G["NVIDIA Riva-Translate-4B-v2<br/>GGUF Q4_K_M · en → pt-BR"]
-    F -- já em pt-BR --> H["Texto pt-BR direto"]
+    E --> F{"Detector de idioma"}
+    F -- EN --> G["Riva Translate 4B Instruct v2<br/>servidor NMT persistente quente na GPU<br/>~0,7–1,4 s por trecho, sem reload"]
+    F -- PT --> H["Texto pt-BR direto"]
     G --> I{"Motor TTS"}
     H --> I
-    I -- Magpie Turbo --> J["NeMo-Speech.cpp serve<br/>C++ CUDA · Magpie 357M + NanoCodec<br/>Vozes femininas Sofia / Aria"]
-    I -- Chatterbox Express --> K["Subprocesso isolado<br/>Chatterbox pt-BR · CUDA Graph T3<br/>Clonagem de voz feminina"]
-    J --> L["WAV por trecho + WAV mestre<br/>pausas inteligentes por capítulo"]
+    I -- OmniVoice Fluido --> J["audiocpp_server (C++ ggml CUDA)<br/>Perfil de voz + 16 passos + flash attention<br/>Prosódia sutil de respiros/pausas"]
+    I -- Chatterbox / Magpie --> K["Chatterbox pt-BR (CUDA Graph T3)<br/>ou Magpie C++ (rápido, sotaque EN)"]
+    J --> L["Masterização por trecho<br/>loudness igual + compressor + limiter"]
     K --> L
-    L --> M["Frontend futurista<br/>player Web Audio + espectro + HUD GPU"]
+    L --> M["MossFormer2 SR (opcional)<br/>reconstrução neural de agudos<br/>+ resample VHQ para 44,1 / 48 kHz"]
+    M --> N["Frontend futurista<br/>stream progressivo + perfis + espectro"]
 ```
 
-### Por que dois motores de voz?
+### Os três motores disponíveis
 
-| Motor | Quando usar | Características |
+| Motor | Quando usar | Notas medidas na RTX 2060 |
 |---|---|---|
-| **Magpie Turbo** *(padrão)* | Livros inteiros, velocidade máxima | Runtime oficial NVIDIA em C++ (`NeMo-Speech.cpp`) com CUDA Graphs e servidor HTTP persistente. Gera **muito mais rápido que tempo real** na RTX 2060. Vozes femininas: **Sofia** (índice `4`) e **Aria** (índice `0`). |
-| **Chatterbox Express** | Máxima entonação coloquial e clonagem de voz | Fine-tune **dedicado exclusivamente a pt-BR** (V3 Single Language Pack). Aceita áudio de referência de uma voz feminina real (padrão: `refs/pt_br_f2.wav` do demo oficial) e slider de expressão (`exaggeration`). Acelerado pelo nosso **CUDA Graph T3** (`app/t3_fast.py`). |
+| **OmniVoice Fluido ★ (padrão recomendado)** | Melhor fluidez, sotaque brasileiro nativo e perfis de voz | Clonagem de referência brasileira real ou Voice Design/auto. ~7× RT em trechos longos (~5,8× RT por parágrafo inteiro warm), **44,1/48 kHz com SR neural**. Pesos CC-BY-NC (**uso não comercial**). |
+| **Chatterbox Express** | Clonagem pt-BR MIT (uso comercial permitido) | Fine-tune dedicado pt-BR (V3), acelerado pelo nosso **CUDA Graph T3** (~79 tok/s vs 18,5 do baseline). Subprocesso isolado com VRAM zerada ao sair. Saída masterizada em 44,1 kHz. |
+| **Magpie Turbo** | Rascunho rápido / máxima velocidade | C++ oficial NVIDIA (`NeMo-Speech.cpp`), ~8–9× RT de síntese. **Observação real:** usa vozes nativas de inglês falando pt-BR — nossos testes ouvidos confirmaram sotaque estrangeiro perceptível, por isso virou opção de rascunho, não padrão. |
 
-> **Detalhe importante sobre nomes de vozes no Magpie v2607:** o GGUF publicado contém metadados antigos de `speaker_names` da versão v2602. Se pedirmos `--voice Sofia`, ele mapeia para o índice `1` (que no v2607 é uma voz masculina, Jason!). O OpenAudioBook mapeia os nomes femininos explicitamente para os índices numéricos corretos do v2607: **`4` = Sofia (feminina)** e **`0` = Aria (feminina)** — verificado em log de runtime (`speaker=4` / `speaker=0`).
+---
+
+## Perfis de voz (clone BR, Voice Design e auto voice)
+
+No frontend, o painel **Perfis de voz** lista perfis agrupados por família (carregados de `GET /api/voice-profiles`):
+
+### 1. Perfis por clonagem (`kind = clone`) — mais fiéis ao sotaque brasileiro nativo (recomendado)
+
+- Cada perfil guarda o par **`voice_ref` (WAV de referência)** + **`reference_text` (transcrição exata da referência)**.
+- Perfis embutidos prontos com transcrição real verificada via Parakeet ASR:
+  - **`sofia_natural`** (*Sofia Natural*): clipe de 9,88 s da fala feminina brasileira real, texto `"E aí, sempre minha vida foi toda, tanto que eu, né, eu sou praticamente autodidata em falar inglês, porque eu sonhava, né?"` — validado com **0,0% de WER** no trecho de teste de 90 palavras.
+  - **`sofia_narradora`** (*Sofia Narradora — frase alt.*): segundo trecho real da mesma falante (`"Então, quando eu era criança, adolescente, ... iria pra Hollywood."`), 7,36 s, transcrição exata.
+- **Servidor `server.json` com `voice_presets`:** o `FluidVoiceRuntime` gera o config do `audiocpp_server` contendo todos os presets de clone em `voice_presets` com nomes fixos (`sofia_natural`, etc.). Perfis built-in são usados por nome (`"voice": "sofia_natural"`) e perfis personalizados recebem `voice_ref`/`reference_text` explícitos (override por requisição).
+- Por que `default_voice_preset` **não** é fixado globalmente no servidor: se houvesse um preset padrão de clonagem, o próprio servidor injetaria `voice_ref` automaticamente também nos pedidos de *Voice Design* e *auto voice*! Omitindo o default global e selecionando o preset por requisição, cada modo de perfil recebe exatamente o que pediu — confirmado em testes (`ref_transcript_used` vazio em design/auto).
+- **Criar seus próprios perfis pela UI (ou API):** clique em **"+ Criar perfil de clonagem com seu áudio"**, dê um nome e envie um WAV/MP3 de voz feminina. O backend roda **NVIDIA Parakeet-TDT 0.6B v3 ASR** com timestamps de palavras, corta automaticamente a primeira frase completa alinhada (4–12 s) e grava o par `(WAV cortado 24 kHz + transcrição exata)` em `data/voice_refs/` e `data/voice_profiles.json` (local, nunca commitado). Você pode excluir seus perfis pela UI ou `DELETE /api/voice-profiles/{id}`.
+
+### 2. Perfis por descrição — Voice Design (`kind = design`, via `instruct`)
+
+- O OmniVoice valida `instruct` contra um **conjunto fechado de tokens** (fonte: `prompt_builder.cpp` do `audio.cpp`). Categorias mutuamente exclusivas (no máximo 1 item por grupo):
+  - Gênero: `female`, `male`
+  - Idade: `child`, `teenager`, `young adult`, `middle-aged`, `elderly`
+  - Pitch: `very low pitch`, `low pitch`, `moderate pitch`, `high pitch`, `very high pitch`
+  - Estilo: `whisper`
+  - Sotaque (rótulos do modelo): `american accent`, `british accent`, `australian accent`, `canadian accent`, `indian accent`, `korean accent`, `portuguese accent`, `russian accent`, `japanese accent`
+- Presets prontos testados:
+  - **`helena_jovem`** (*Helena Jovem Clara*): `female, young adult, moderate pitch`
+  - **`dona_lucia_calma`** (*Dona Lúcia Calma*): `female, middle-aged, low pitch`
+  - **`voz_sussurro`** (*Voz Suave Sussurrada*): `female, young adult, whisper`
+- A UI tem **chips clicáveis** para montar/remover atributos respeitando exclusão por categoria. O campo só substitui o preset do perfil quando você **edita manualmente** (`instructDirty`) — selecionar um perfil sempre parte do preset limpo dele. Validação em três camadas: chips, front-end e HTTP 400 imediato no backend (em vez de falhar 10 s depois com HTTP 500 do servidor de modelo).
+- Nota honesta: para sotaque brasileiro uniforme capítulo a capítulo, **clonagem com referência brasileira é mais estável**; descrição é ótima para variar idade, pitch e estilo.
+
+### 3. Voz automática — `auto voice` (`kind = auto`, preset `auto_voice`)
+
+- Envia apenas `text` e `language="pt"` — **sem `voice_ref` e sem `instruct`**. O modelo escolhe uma voz adequada ao texto. Simples para testes rápidos, sem personagem fixo.
+
+---
+
+## Respiros sutis e pausas por pontuação (prosódia humana)
+
+Implementado em `app/prosody.py` para dar naturalidade de locução sem ficar exagerado ("não fique muito forte"):
+
+- Três níveis na UI:
+  - **Sutil (padrão)** — respiros leves e raros;
+  - **Moderado** — pausas/respiros um pouco mais perceptíveis;
+  - **Desligado** — sem pausas extras (1 chamada de TTS por trecho inteiro, máxima velocidade).
+- **Divisão por frases:** mantém frases completas intactas e só quebra frases longas em vírgulas (`;`, `—`) quando passam de ~48 palavras. A pontuação original é preservada para a entonação do modelo.
+- **Pausas guiadas pela pontuação** com jitter aleatório controlado e seed reproduzível:
+  - Modo **sutil** (faixas em ms, ±8% extra): vírgula ~120–200 ms · frase (`.`) ~240–340 ms · pergunta ~260–360 ms · exclamação ~230–340 ms · reticências ~380–520 ms · parágrafo ~450–650 ms · título de capítulo ~750–1000 ms.
+- **Respiros dentro do orçamento da pausa:**
+  - O respiro fica **dentro** da janela da pausa (não soma duração desnecessária) e só ocorre em pausas ≥300 ms — **nunca** em vírgulas.
+  - Probabilidade por tipo no modo sutil: frase ~20%, pergunta ~18%, reticências ~22%, parágrafo ~38%, título ~45% (ou seja, respiros esporádicos como um narrador real, não em toda frase).
+  - Som do respiro: ruído filtrado por **band-pass suave (220–1050 Hz)**, envelope assométrico de cosseno elevado (ataque suave 38% / soltura 62%), fades de 6 ms anti-clique, RMS alvo de ~20% do RMS da fala (~14 dB mais baixo que a voz) e **teto duro de amplitude 0,044** — sutil e sem chiado agressivo.
+- Resultado do master e dos trechos reflete a duração real com pausas e respiros; o contador `breaths_added` aparece no rótulo final do job e nos cartões dos trechos.
+
+---
+
+## Masterização sem spikes e saída em pelo menos 44,1 kHz
+
+Implementado em `app/mastering.py` (DSP vetorizado numpy/scipy, custo de milissegundos por trecho na CPU, sem gastar VRAM):
+
+1. **Remoção de offset DC** e sanitização anti-NaN (`nan_to_num`).
+2. **Equalização de loudness por RMS de fala ativa:** mede o RMS dos quadros de voz ativa (ignorando silêncios) e aplica ganho para levar cada segmento ao mesmo nível alvo (~`0.115` RMS de fala). Testado em trechos reais: RMS ativo de `0,0637` e `0,0651` convergiram para **`0,1150` e `0,1148`** — volume uniforme do início ao fim, sem picos de um trecho para outro.
+3. **Compressor RMS suave** (razão ~2,4:1 acima do limiar de 0,30, envelope alisado) para suavizar picos internos de intensidade sem "esmagar" a dinâmica.
+4. **Limitador de pico lookahead** (`maximum_filter1d` com antecipação e liberação suave de ganho) com teto rígido de **0,89 (~ -1 dBFS)** — nunca há clipping. Aplicado também **depois** da super-resolução.
+
+### Frequência de amostragem e banda audível
+
+- Nyquist: 22,05 kHz (Magpie) só reproduz até ~11 kHz (deixa sibilantes abafados); 24 kHz (OmniVoice/Chatterbox) vai a ~12 kHz; **44,1 kHz / 48 kHz cobrem a banda audível inteira (~20–24 kHz)**.
+- A taxa de amostragem sozinha não recupera harmônicos acima de 12 kHz se eles não existirem no áudio base. Por isso, sobre a síntese 24 kHz, aplicamos no audiobook mestre a **super-resolução neural MossFormer2 SR 48K**:
+  - Modelo leve F16 de **~210 MB** (ClearVoice/Alibaba) que usa rede de mel-features + vocoder Snake para reconstruir agudos e preserva a banda grave do áudio original.
+  - **Verificação espectral medida por FFT:** antes do SR, a energia na faixa **12–20 kHz era 0,0%** (limite de Nyquist dos 24 kHz); após o MossFormer2 SR, passou a **~0,20%** dessa faixa — harmônicos altos reais adicionados, não apenas interpolados.
+  - Em seguida, para `44100 Hz` selecionado, reamostragem sinc **soxr VHQ** de 48 kHz → 44,1 kHz exatos. Para `48000 Hz`, fica direto na taxa nativa do SR.
+- **Garantia verificada em E2E:** o WAV mestre e os WAVs dos trechos saem na taxa escolhida (**44.100 Hz** padrão ou **48.000 Hz**), com pico limitado ≤0,89.
 
 ---
 
 ## Modelos usados
 
-| Modelo | Função | Peso / formato | Licença | Link Hugging Face |
+| Modelo | Função | Peso / formato | Licença (pesos) | Link Hugging Face |
 |---|---|---|---|---|
-| **nvidia/magpie_tts_multilingual_357m** (v2607) | TTS multilíngue com suporte nativo `pt-BR` (treinado também com corpus brasileiros `pt-br_char` e TTS-Portuguese Corpus) | 357M–364M params · GGUF F16 (~542 MiB) + NanoCodec (~75 MiB) · saída PCM16 22,05 kHz | NVIDIA Open Model License | [link](https://huggingface.co/nvidia/magpie_tts_multilingual_357m) |
-| **nvidia/nemo-nano-codec-22khz-1.89kbps-21.5fps** | Decodificador neural de tokens de áudio (vocoder NanoCodec) | GGUF F16 | NVIDIA Open Model License | [link](https://huggingface.co/nvidia/nemo-nano-codec-22khz-1.89kbps-21.5fps) |
-| **nvidia/Riva-Translate-4B-Instruct-v2** | Tradução neural local EN → pt-BR (tag `en-pt-br`; FLORES-101 En→pt-BR reportado: COMET 0,91, XCOMET 0,96) | GGUF **Q4_K_M** (~2,63 GB — cabe na VRAM junto com Magpie) | NVIDIA Open Model License | [link](https://huggingface.co/nvidia/Riva-Translate-4B-Instruct-v2) · [GGUF Q4_K_M](https://huggingface.co/bankiel-nv/Riva-Translate-4B-Instruct-v2-GGUF) |
-| **ResembleAI/Chatterbox-Multilingual-pt-br** | Fine-tune single-language pt-BR do Chatterbox V3 para entonação expressiva e clonagem | T3 500M (~2,14 GB safetensors) + S3Gen (~1,06 GB) + VoiceEncoder | MIT (áudio com marca d'água PerTh embutida) | [link](https://huggingface.co/ResembleAI/Chatterbox-Multilingual-pt-br) |
-| **PyTorch 2.8.0 + cu128** | Execução do Chatterbox (somente quando o motor Chatterbox é escolhido) | Tensor Cores FP16 no T3 + sampler/S3Gen em FP32 | BSD-style | wheels oficiais `cu128` |
+| **k2-fsa/OmniVoice** (GGUF Q8_0 via `audio.cpp`) | Motor padrão de TTS — clonagem zero-shot BR (`voice_ref`+`reference_text`), Voice Design (`instruct`) e auto voice; 600+ idiomas | 0,6B · GGUF Q8_0 (~1,29 GB) · saída nativa 24 kHz | **CC-BY-NC (não comercial)** — código Apache 2.0 | [link](https://huggingface.co/k2-fsa/OmniVoice) · [GGUF](https://huggingface.co/audio-cpp/audio.cpp-gguf) |
+| **alibabasglab/MossFormer2_SR_48K** (GGUF F16) | Super-resolução neural de fala → 48 kHz com harmônicos restaurados | ~210 MB F16 | Apache 2.0 (arquivo LICENSE do pacote) | [link](https://huggingface.co/alibabasglab/MossFormer2_SR_48K) · [GGUF](https://huggingface.co/audio-cpp/audio.cpp-gguf) |
+| **nvidia/parakeet-tdt-0.6b-v3** (GGUF Q8_0 via `audio.cpp`) | ASR em `pt` e 24 línguas: transcreve referências customizadas com timestamps e mede WER nos testes | 0,6B · Q8_0 (~873 MB) | CC BY 4.0 | [link](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) · [GGUF](https://huggingface.co/audio-cpp/audio.cpp-gguf) |
+| **nvidia/Riva-Translate-4B-Instruct-v2** | Tradução neural EN → **pt-BR** (tag `en-pt-br`) | GGUF Q4_K_M (~2,63 GB) · runtime C++ `NeMo-Speech.cpp` | NVIDIA Open Model License | [link](https://huggingface.co/nvidia/Riva-Translate-4B-Instruct-v2) · [GGUF](https://huggingface.co/bankiel-nv/Riva-Translate-4B-Instruct-v2-GGUF) |
+| **nvidia/magpie_tts_multilingual_357m** (v2607) + **NanoCodec** | Motor opcional Magpie Turbo (rascunho rápido) | GGUF F16 (~542 MiB) + NanoCodec (~75 MiB) · 22,05 kHz | NVIDIA Open Model License | [link](https://huggingface.co/nvidia/magpie_tts_multilingual_357m) |
+| **ResembleAI/Chatterbox-Multilingual-pt-br** | Motor opcional Chatterbox pt-BR MIT | T3 500M + S3Gen (~3,2 GB) · 24 kHz | MIT (+ marca d'água PerTh no áudio) | [link](https://huggingface.co/ResembleAI/Chatterbox-Multilingual-pt-br) |
 
-O pacote de inferência em C++ usado para Magpie, NanoCodec e Riva Translate é o **[NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp)** (`v0.4.0`, build oficial `windows-x86_64-cuda`), que já embute `llama.cpp` e `ggml-cuda` e baixa pesos verificados por SHA-256.
+Runtimes nativos C++ usados:
+- **[`audio.cpp`](https://github.com/0xShug0/audio.cpp)** (`v0.9.10-preview` Windows x64 CUDA 12.4, Apache 2.0) para OmniVoice, MossFormer2 SR e Parakeet ASR — servidor HTTP persistente (`audiocpp_server`) com lazy load, sessões reutilizadas e `voice_presets`.
+- **[`NeMo-Speech.cpp`](https://github.com/NVIDIA/NeMo-Speech.cpp)** (`v0.4.0` Windows CUDA, Apache 2.0) para tradução Riva Translate persistente e Magpie.
 
 ---
 
-## Inferência rápida e sem CPU↔GPU swapping (otimizações NVIDIA)
+## Inferência, VRAM, streaming e cancelamento (otimizações medidas)
 
-A plataforma de referência tem **6 GB de VRAM**. Nessa realidade, "rodar o modelo maior" ou "usar fp16" não é automaticamente mais rápido — o principal inimigo de latência no Windows é a **paginação de memória WDDM** (quando a VRAM lota, o driver move páginas da GPU para a RAM do sistema via PCIe).
+### 1. Tradutor e voz quentes na GPU, carregados UMA vez por job (zero reload por lote)
 
-### 1. O gargalo real que encontramos no Chatterbox (~19 tok/s)
+Antes usávamos tradução por mini-lotes via CLI descartável, pagando ~5 s de carregamento do modelo a cada 6 frases. Depois de medir o consumo e a velocidade reais, mudamos para:
 
-Medindo o loop de decodificação do T3 (`T3.inference`), descobrimos três fatores:
+- Servidor **NMT-only persistente** do NeMo (`nemo-speech serve --nmt-model ...` — sem carregar Magpie TTS, o que economiza ~1 GB de VRAM) com contexto contido `n_ctx=768` e `max_new_tokens=384`.
+- Servidor persistente **`audiocpp_server`** para OmniVoice (`lazy_load: true`, `max_loaded_models: 1`).
+- Antes do loop do livro, o backend faz **um único pré-aquecimento** de tradução e de síntese (incluindo captura/construção de grafos e carregamento do modelo de voz na VRAM) — assim o **primeiro segmento do livro já roda na velocidade máxima**, não no preço de cold load.
+- O loop processa **segmento a segmento intercalado**: traduz 1 segmento no tradutor quente (~0,7–1,4 s) → sintetiza no OmniVoice quente → grava WAV pronto e atualiza o manifest **imediatamente** → vai para o próximo.
 
-1. **Conversão de KV cache legado a cada token:** o loop original entrega `past_key_values` como tupla de tuplas. No Transformers 4.46 isso dispara `DynamicCache.from_legacy_cache` / `to_legacy_cache` a cada passo, copiando centenas de megabytes em dezenas de tensores.
-2. **Custo de despacho Python:** depois de passar `DynamicCache` direto, os tokens gerados ficaram **100% idênticos** (KL = 0), mas a velocidade continuou ~19,5 tok/s. O modelo é pequeno (0,5B) e roda em batch pequeno (CFG batch=2): a GPU termina cada micro-kernel em microssegundos e fica esperando o Python disparar milhares de operações para as 30 camadas.
-3. **Cliff de paginação WDDM em fp16 com pesos fp32:** testamos `torch.autocast("cuda", dtype=fp16)` mantendo pesos em fp32 — o pico de VRAM alocada subiu para **4,84 GiB**, encostando no teto de VRAM livre. A partir de ~134 tokens gerados a velocidade caiu de **~18,5 tok/s para 1,0–1,6 tok/s** (175 s de parede para gerar 12,4 s de áudio). Isso é exatamente o sintoma de *CPU swapping* de páginas da GPU para a RAM do Windows.
+Medido em teste isolado com GPU limpa (8 segmentos EN → PT-BR):
+- **Tempo médio de tradução por trecho traduzido: 0,73 s** (zero reloads!).
+- **Primeiro trecho pronto para ouvir em 17,8 s** (contando carregar e pré-aquecer os dois modelos do zero) e os próximos trechos ficando prontos a cada **~3,2–4 segundos** — você ouve o trecho 1 enquanto os trechos 2..N ainda estão sendo gerados (`partial_streaming_confirmed: true`).
 
-### 2. Solução implementada em `app/t3_fast.py` (CUDA Graph + StaticCache)
+### 2. Sem "lixo" de VRAM na placa depois de terminar
 
-Implementamos um decodificador CUDA Graph manual (`FastT3Decoder`) para o T3 do Chatterbox:
+- O app **não pré-carrega Magpie/NMT na inicialização** — servidor abre usando só VRAM de desktop (~550–600 MiB totais).
+- Por padrão (`keep_warm` desmarcado na UI), **ao final de cada job (ou ao cancelar) o tradutor e os pesos do OmniVoice são descarregados automaticamente** — medido em teste: VRAM total voltou para **573 MiB**.
+- Para workflows de vários lotes seguidos onde você quer velocidade máxima entre jobs, marque **"Manter modelos quentes na GPU após terminar"** (`keep_warm`) na UI — nesse caso eles ficam prontos para o próximo job. O servidor `audiocpp_server` também recebe `--idle-unload-ms 90000` (descarrega modelos ociosos após 90 s) e há watchdog para o Magpie.
 
-- **`StaticCache` pré-alocado** (`index_copy_` in-place no índice `cache_position`) — sem realocação ou `torch.cat` de chaves/valores a cada token.
-- **Grafo capturado uma única vez e reutilizado entre todas as frases:** o passo de decodificação inteiro (incremento de posição, atualização in-place da máscara causal, `speech_emb` + posição aprendida, 30 camadas Llama e `speech_head`) roda via **uma única chamada `graph.replay()`**.
-- **Prefill eager por frase** no mesmo `StaticCache` (diferença de prefill vs referência sem cache medida: **0,0**).
-- **Precisão numérica preservada:**
-  - Modo **`fp32`**: sampler em fp32 e pesos do T3 em fp32 — sequência amostrada **100% idêntica** ao baseline original, **KL = 0,0 nats**.
-  - Modo **`fp16` (padrão do Chatterbox Express):** pesos do T3 em fp16 (usando Tensor Cores Turing e metade do tráfego de leitura de pesos), mas **sampler/logits em fp32 e vocoder S3Gen em fp32**. A qualidade foi verificada com *teacher forcing* sobre os tokens gerados pelo baseline fp32:
-    - Divergência KL média: **1,1e-5 nats** (praticamente zero).
-    - Concordância de top-1 argmax: **99,68%**.
-    - NLL médio: **2,1016** contra **2,1014** do fp32 (diferença de 0,01%).
-- **VRAM máxima cai para ~2,95 GiB** (abaixo dos 3,79 GiB do baseline fp32 e muito longe do teto de paginação do Windows).
+### 3. Controle total de cancelamento (funciona sempre)
 
-### 3. Isolamento anti-swapping por subprocesso e gestão de VRAM
+Dois níveis, ambos testados E2E:
 
-No Windows com 6 GB, **dois motores grandes não podem ocupar a VRAM ao mesmo tempo**:
+- **Botão `Cancelar` do job (`POST /api/jobs/{id}/cancel`):** cancelamento cooperativo — seta flag imediata e **mata a árvore de processo da tradução CLI ou do worker Chatterbox** via `taskkill /T /F` (elimina o caso anterior em que um job de 1672 segmentos ficava preso em `Cancelamento solicitado...` dentro de uma única tradução gigante). Em teste mediu **0,82 s–1 s** até status `cancelled` e liberação de VRAM automática para ~625 MiB.
+- **Botão mestre `Parar tudo / GPU` no HUD da placa (`POST /api/system/stop-and-free`):** cancela **todos** os jobs ativos (inclusive jobs disparados por scripts externos ou por mim), mata imediatamente todos os processos filhos registrados (`ACTIVE_CHILD_PROCS`) e encerra por árvore os processos dos servidores de modelo — **sem esperar lock de modelo nem rota HTTP de descarga lenta**. Medido durante síntese ativa: **HTTP de resposta em 1,22 s, job `cancelled` e VRAM em 648 MiB 3 s depois**.
 
-- **Modo Magpie Turbo:** sobe **um único servidor persistente** `nemo-speech serve` contendo MagpieTTS e Riva Translate ao mesmo tempo em `cuda:0` (~5,1 GB usados, margem de ~0,8 GB livre). Opções explícitas:
-  - `--tts.uma-mode off` → desliga CUDA Managed Memory (UMA), evitando migração sob demanda de páginas entre RAM e VRAM.
-  - `--tts.use-kv-cache` → cache KV ligado.
-  - `--tts.lt-backend cuda` → local transformer do Magpie na GPU.
-  - `--nmt.model.n_ctx 1024` → contexto de tradução dimensionado para frases/trechos (KV cache de ~136 MiB).
-  - Reutilização do processo HTTP entre todos os trechos + sessão `requests.Session` com *keep-alive* (nada de carregar modelo por parágrafo).
-- **Modo Chatterbox Express (fluxo anti-swap estrito):**
-  1. O backend **encerra o servidor Magpie/NMT** antes de qualquer coisa e aguarda liberação da porta e das alocações de VRAM (o PID do servidor é gravado em `data/nemo_serve.pid` e só processos verificados `nemo-speech` são encerrados, mesmo se o backend tiver reiniciado).
-  2. Traduz todos os trechos necessários em **um único lote via CLI** `nemo-speech translate -i entrada.txt -o saida.txt` — que carrega o tradutor, traduz tudo de uma vez e **termina o processo liberando 100% da VRAM** do tradutor.
-  3. Só então dispara `app/cb_worker.py` num **subprocesso Python separado** com `FastT3Decoder`. Quando o worker termina, o sistema operacional recupera toda a VRAM e a RAM do processo — sem fragmentação residual na aplicação web.
+### 4. Front-end fluido para livros grandes (milhares de trechos)
+
+- **Isolamento de visualização por sessão (`sessionStorage`):** dar F5 restaura **exatamente o job que estava aberto na sua aba** — nunca anexa automaticamente a um job externo ou de teste que esteja rodando no servidor.
+- **Sem remoção/recriação de cartões em polling:** o `renderSegments` usa **um único Map `O(N)`** por atualização (antes fazia `querySelector` por cartão → O(N²) DOM que congelava telas com 1672 trechos!) e só reescreve o `innerHTML` de cartões cuja assinatura mudou. Trechos já prontos nunca são destruídos, e cada um tem seu **player nativo `<audio controls>`** (nunca depende de estado JS para tocar, e tocar um pausa os outros automaticamente).
+- **Feedback de vida constante:**
+  - Cronômetro de tempo decorrido atualizado localmente **a cada 1 s**;
+  - Sub-progresso mostrando `Traduzidos: X/N · Com áudio: Y/N` separadamente;
+  - Throughput (`RTFx`) e métrica do último trecho atualizados a partir do primeiro segmento pronto;
+  - Mensagem de erro completa visível em vermelho caso um job falhe (nunca mais `0/3` silencioso).
+
+### 5. Nota técnica: Qwen3-TTS, "extrair pt-BR" e aceleração
+
+Testamos também o **Qwen3-TTS 0.6B Base Q8_0** via `audio.cpp` na RTX 2060:
+- **Por que não "extrair só o pt-BR" ou congelar os outros pesos:** os pesos do backbone de um LLM/TTS multilíngue são compartilhados entre os idiomas — não existe uma fatia isolada de pesos `pt` que possa ser recortada. E **congelar pesos** (`requires_grad=False`) só economiza memória de gradientes/estado do otimizador em **treino**, não reduz VRAM de pesos nem FLOPs no forward de inferência.
+- O que de fato acelera Qwen3-TTS: tokenizer a **12 Hz** (~12,5 frames/s de áudio — 90 tokens/s equivalem a ~7× RT se sustentados), versão 0,6B, Q8_0 e preset `cuda_perf`. Nos nossos testes em C++ (`audio.cpp`) na Turing sm_75, o Qwen3-TTS 0,6B Q8 ficou entre **~1,4× e ~2,3× tempo real** (e o GGUF alvo precisou de seed/limites controlados para não gerar longo demais com temperatura 0,9), enquanto o **OmniVoice a 16 passos** entregou **~7× tempo real** com WER **0,0%**. Por isso escolhemos OmniVoice como motor fluido principal. Para pesquisa própria, o modelo suporta **VoiceDesign** (24 kHz) ou clone Base em Python (`qwen-tts`), num ambiente separado porque `qwen-tts` exige `transformers==4.57.3` (conflita com o `4.46.3` do Chatterbox).
 
 ---
 
 ## Benchmarks medidos na RTX 2060 (6 GB, i5-10400)
 
-### Aceleração do T3 do Chatterbox (mesmo texto, mesma seed 1234, CFG preservado)
+### Aceleração do T3 do Chatterbox (CUDA Graph + StaticCache em `app/t3_fast.py`)
 
-| Variante | T3 tok/s | Tempo T3 | Tempo total de áudio gerado | RTFx total | Pico VRAM alocada | Equivalência com baseline fp32 |
-|---|---:|---:|---:|---:|---:|---|
-| Baseline original (fp32) | ~18,5 | 16,59 s | 12,24 s áudio / 18,86 s | 0,65× | 3,79 GiB | 100% (referência) |
-| Autocast fp16 (pesos fp32 — **não usar em 6 GB**) | 18,5 → **~1,2** | ~170 s | 12,40 s áudio / **175,17 s** | 0,07× | **4,84 GiB** (swap WDDM!) | degradada pelo swap |
-| **CUDA Graph T3 fp32** | **38,3–39,5** | 6,92–9,26 s | ~10,8–14,1 s áudio / 9,0–11,8 s | **~1,19×** | ~4,29–4,37 GiB | **100% tokens iguais · KL 0,0** |
-| **CUDA Graph T3 fp16** *(padrão no app)* | **~72–79** | 3,39–4,94 s | ~10,6–14,2 s áudio / 5,5–7,6 s | **~1,87–1,92×** | **~2,94–3,03 GiB** | **KL 1,1e-5 nats · top-1 99,68%** |
+| Variante | T3 tok/s | RTFx total | Pico VRAM alocada | Equivalência com baseline fp32 |
+|---|---:|---:|---:|---|
+| Baseline original (fp32) | ~18,5 | ~0,65× | 3,79 GiB | 100% (referência) |
+| Autocast fp16 com pesos fp32 (**evitar em 6 GB**) | 18,5 → **~1,2** (paginação WDDM) | 0,07× (175 s para 12,4 s áudio) | **4,84 GiB** | degradada por swap RAM↔GPU |
+| **CUDA Graph T3 fp32** | **38,3–39,5** | ~1,19× | ~4,3 GiB | **100% tokens iguais · KL 0,0 nats** |
+| **CUDA Graph T3 fp16 pesos** (sampler e S3Gen fp32) | **~72–79** | **~1,87–1,92×** | **~2,95 GiB** | **KL 1,1e-5 nats · top-1 99,68%** |
 
-### Pipeline completo no servidor da aplicação (FastAPI + NeMo-Speech serve)
+### Motores e perfis E2E (servidor real FastAPI)
 
-<!-- E2E_RESULTS_START -->
-Execução real da bateria `scripts/run_e2e_checks.py` (três jobs em sequência na mesma RTX 2060, exercitando a transição Magpie → Chatterbox → Magpie):
-
-| Teste E2E real | Entrada | Áudio gerado | Tempo parede total | Síntese (RTFx) | Tradução | Observações |
-|---|---|---:|---:|---:|---:|---|
-| **PDF → Magpie Turbo** (voz Sofia, `auto`) | PDF de exemplo (4 págs., págs. 1–3 EN + pág. 4 pt-BR) | **168,02 s** | **24,5 s** | **9,77× RT** | 7,13 s (10 trechos) | Página já em pt-BR **não** foi retraduzida; WAV completo verificado (RIFF). |
-| **PDF → Chatterbox fp16 CUDA Graph** (`auto`) | PDF de exemplo (págs. 1–2, 6 segmentos) | **94,72 s** | 116,6 s¹ | **1,93× RT** | 8,42 s em lote (6 trechos) | **T3 por trecho: 76,4–79,9 tok/s**. Fluxo parou o servidor Magpie, liberou VRAM, traduziu via CLI e rodou worker isolado. VRAM após saída do worker: **635 MiB** totais no sistema. |
-| **EPUB real (livro comercial EN) → Magpie Turbo** (voz Sofia, `auto`, intervalo de seções 4–4) | *Five Billion Years of Solitude* (Lee Billings), Capítulo 1 *"Looking for Longevity"* (92 trechos, ~5.700 palavras) | **2.680,36 s (44 min 40 s)** | **477,8 s (7 min 58 s)** | **8,73× RT** | 157,01 s (92 trechos) | **~6× mais rápido que o tempo real de ponta a ponta** para um livro real. Leitor reconheceu capítulo pelo título e uniu drop caps. O WAV foi salvo apenas localmente para o autor do teste (não está no repositório por direitos autorais). |
-
-¹ O tempo de 116,6 s do Chatterbox inclui ~38 s de primeira carga do novo `.venv` (varredura inicial de antivírus em DLLs novas do PyTorch + carga dos 3,2 GB de pesos + captura do CUDA Graph e warmup). Em execuções seguintes a carga cai bastante. Ainda assim, o Chatterbox gerou ~3× mais rápido que o baseline original (~0,65× RT → ~1,93× RT) com consumo máximo de ~3 GiB de VRAM.
-
-Os arquivos de áudio do teste ficaram somente locais (na pasta `data/` ignorada pelo Git e, no caso do EPUB comercial, na pasta `Downloads` do usuário que forneceu o arquivo).
-<!-- E2E_RESULTS_END -->
+| Teste E2E real (GPU limpa, isolado) | Resultado medido |
+|---|---|
+| **OmniVoice 16 passos + flash attention (clone BR com transcrição verdadeira, segmento de 90 palavras)** | **37,52 s de áudio em 5,39 s de sessão → 6,96× tempo real** · pico de sistema ~2,65 GB · **WER = 0,0%** no ASR Parakeet |
+| OmniVoice 32 passos + flash attention (mesmo trecho) | 3,73× RT · WER 1,1% |
+| Qwen3-TTS 0.6B Q8 (`cuda_perf`, ref alinhada) | 2,29× RT · WER 2,2% |
+| **Pipeline quente completo (tradução Riva + OmniVoice + prosódia sutil + masterização, 8 segmentos EN)** | Primeiro áudio em **17,8 s** · tradução quente média **0,73 s/trecho** · TTS efetivo **4,38× RT** · áudio mestre **44100 Hz** · **3 respiros sutis** · VRAM após descarga **573 MiB** |
+| **Streaming progressivo E2E (`scripts/run_streaming_e2e.py`)** | `partial_streaming_confirmed: true` (trechos disponíveis para ouvir enquanto job ainda roda), 8 atualizações de progresso, pico do master **0,8775** (teto 0,89 respeitado) |
+| **Perfis por preset nomeado `sofia_natural` + prosódia sutil + SR → 44,1 kHz** | Concluído · WER do trecho **0,0%** · **3 respiros adicionados** · mestre 103,52 s em 44100 Hz |
+| **Perfil customizado criado por upload (Parakeet ASR) → 48 kHz** | Concluído em 48000 Hz · 2 respiros sutis · perfil excluído depois via API |
+| **Perfis Voice Design (`helena_jovem`, `dona_lucia_calma`, `voz_sussurro`) e `auto_voice`** | Todos concluídos (`audio_s` ~26,4–27,5 s por frase de teste, `rtfx` ~4,2–4,7×, `ref_transcript_used` vazio confirmando que nenhuma referência de clone foi injetada) |
+| **Instrução inválida (`'clear voice'`)** | Rejeitada imediatamente com **HTTP 400** e lista de atributos válidos (sem criar job quebrado) |
+| **Cancelamento normal vs Botão `Parar tudo / GPU`** | Cancel normal → `cancelled` + VRAM 625 MiB. `Parar tudo / GPU` durante síntese ativa com `keep_warm=true` → resposta HTTP em **1,22 s**, status `cancelled`, **VRAM em 648 MiB** 3 s depois |
+| **Teste real EPUB comercial EN (livro inteiro de capítulos, motor Magpie — referência de escala)** | Capítulo de 92 segmentos (~5.700 palavras) → **2.680 s (44 min 40 s)** de áudio traduzido e gerado em 477,8 s (**8,73× RT na síntese**). WAV salvo localmente para o usuário, nunca publicado. |
 
 ---
 
@@ -170,13 +253,12 @@ Os arquivos de áudio do teste ficaram somente locais (na pasta `data/` ignorada
 
 ### Pré-requisitos
 
-- **Windows 10 ou 11 (64-bit)** com PowerShell.
-- **Driver NVIDIA atualizado** (`nvidia-smi` acessível no terminal). O runtime CUDA 13 do NeMo-Speech.cpp traz as DLLs necessárias junto — **não precisa instalar CUDA Toolkit** para o Magpie/Tradução.
-- **GPU NVIDIA com ~6 GB de VRAM ou mais** (testado na RTX 2060 6 GB Turing sm_75). Em placas de 8 GB ou mais há folga ainda maior. FlashAttention 2 e os kernels fundidos do Magpie (CC ≥ 8,0) não são exigidos — o app detecta e usa o caminho CUDA compatível com sua GPU.
-- Aproximadamente **12 GB livres em disco** para todos os modelos e ambiente Python, e **16 GB de RAM** recomendados.
-- Não precisa de `sudo`/administrador: `uv` e tudo mais ficam instalados dentro da pasta do projeto ou no cache do usuário.
+- **Windows 10/11 (64-bit)** e **driver NVIDIA atualizado** (`nvidia-smi` acessível).
+- **GPU NVIDIA com ~6 GB de VRAM ou mais** (testado em RTX 2060 6 GB Turing sm_75 — o caminho CUDA funciona sem kernels fundidos exclusivos de sm_80+). Para usar o modo quente simultâneo NMT+TTS (~5,7 GB de pico), recomenda-se 6 GB com desktop leve; se VRAM for muito disputada por outras apps, feche abas/apps pesados ou desmarque `keep_warm`.
+- **~15 GB livres em disco** para runtimes, pesos e `.venv`; **16 GB de RAM** recomendados.
+- Não requer `sudo` nem administração, nem Docker.
 
-### Método 1 — Script automático (recomendado)
+### Script automático (recomendado)
 
 No PowerShell, dentro da pasta clonada do repositório:
 
@@ -186,129 +268,88 @@ Set-ExecutionPolicy -Scope Process Bypass -Force
 .\start.ps1
 ```
 
-O `bootstrap.ps1` é idempotente (pode ser executado de novo sem repetir downloads já concluídos) e faz:
+O `bootstrap.ps1` é idempotente e faz:
 
-1. Baixa `uv` localmente em `runtime/uv-bin` (caso não esteja no `PATH`).
-2. Baixa o **NeMo-Speech.cpp v0.4.0 Windows CUDA** (544 MB), **confere o SHA-256 oficial publicado no release** e extrai em `runtime/nemo-speech`.
-3. Executa `nemo-speech pull magpie` (baixa Magpie v2607 GGUF + tokenizer + NanoCodec e verifica tamanho/SHA-256 automaticamente para `%LOCALAPPDATA%\NeMoSpeech\models`).
-4. Baixa o GGUF `Q4_K_M` do **Riva Translate 4B v2** para `models/`.
-5. Baixa os pesos do **Chatterbox pt-BR** para `models/cb-ptbr` e a voz feminina de referência oficial para `refs/pt_br_f2.wav`. *(Use `.\bootstrap.ps1 -SkipChatterbox` para pular os ~3,3 GB do Chatterbox se quiser só o Magpie Turbo — nesse caso use o motor Magpie na interface.)*
-6. Cria `.venv` com **Python 3.12** via `uv` e instala `torch==2.8.0` + `torchaudio==2.8.0` (wheels `cu128`) e `requirements.txt`.
-7. Gera `samples/sample_book_en.pdf` para teste imediato.
+1. Baixa `uv` localmente (`runtime/uv-bin`) se não houver no `PATH`.
+2. Baixa o **NeMo-Speech.cpp v0.4.0 Windows CUDA** e **confere SHA-256** antes de extrair (usado para Riva Translate e Magpie).
+3. Executa `nemo-speech pull magpie` (pesos verificados por tamanho/SHA-256).
+4. Baixa o GGUF Q4_K_M do **Riva Translate 4B v2** para `models/`.
+5. Baixa o **`audio.cpp` v0.9.10-preview Windows CUDA 12.4** (pacotes `bin` e `cudart`), **verificando SHA-256 publicados no GitHub Release** (`cc7571...` e `435e6c...`), e extrai em `runtime/audio-cpp/app`.
+6. Baixa os GGUFs do **OmniVoice Q8_0**, **MossFormer2 SR 48K F16** e **Parakeet TDT 0.6B v3 Q8_0** em `models/omnivoice`, `models/mossformer-sr` e `models/asr`.
+7. Baixa os pesos do **Chatterbox pt-BR** (pule com `.\bootstrap.ps1 -SkipChatterbox` se não pretende usar esse motor — economiza ~3,3 GB; as referências femininas de clonagem padrão do OmniVoice já vêm commitadas em `refs/`).
+8. Cria `.venv` (Python 3.12 via `uv`), instala `torch==2.8.0` / `torchaudio==2.8.0` (`cu128`) e `requirements.txt`.
+9. Gera `samples/sample_book_en.pdf`.
 
-O `start.ps1` abre o app em **`http://127.0.0.1:8000`** e já abre o navegador. Para iniciar sem abrir o navegador ou em outra porta:
+Por padrão `start.ps1` abre o navegador em **`http://127.0.0.1:8000`**. Opções: `.\start.ps1 -Port 8080 -NoBrowser`.
 
-```powershell
-.\start.ps1 -Port 8080 -NoBrowser
-```
+Variáveis de ambiente úteis:
 
-### Método 2 — Manual
-
-```powershell
-# Crie e ative um Python 3.12 virtualenv, então instale torch cu128 e requirements:
-py -3.12 -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128
-pip install -r requirements.txt
-
-# Baixe NeMo-Speech.cpp CUDA para runtime/, extraia, e rode:
-.venv\Scripts\nemo-speech.exe pull magpie   # ou aponte NEMO_SPEECH_EXE para o binário correto
-.venv\Scripts\python.exe -m app.server --port 8000 --open
-```
-
-Variáveis de ambiente úteis (todas opcionais):
-
-| Variável | Função |
+| Variável | Função (padrão) |
 |---|---|
-| `NEMO_SPEECH_EXE` | Caminho completo para `nemo-speech.exe` alternativo |
-| `NEMO_SERVE_PORT` | Porta do servidor nativo Magpie/NMT (padrão `8765`) |
-| `NEMO_DEVICE` | Dispositivo CUDA (padrão `cuda:0`) |
-| `OPENAUDIOBOOK_MODELS_DIR` | Pasta alternativa onde estão `models/cb-ptbr` e o GGUF do tradutor |
+| `OPENAUDIOBOOK_KEEP_WARM` | `"1"` mantém modelos quentes após jobs (equivale a marcar `keep_warm`) |
+| `OPENAUDIOBOOK_IDLE_UNLOAD_S` | Segundos de inatividade antes do watchdog descarregar Magpie/NMT (padrão `120`) |
+| `AUDIOCPP_IDLE_UNLOAD_MS` | Inatividade em ms para o servidor `audiocpp_server` descarregar pesos residentes (padrão `90000`) |
+| `NMT_SERVER_PORT` / `AUDIOCPP_SERVER_PORT` / `NEMO_SERVE_PORT` | Portas dos servidores persistentes (`8766` / `8770` / `8765`) |
+| `NEMO_SPEECH_EXE` / `AUDIOCPP_SERVER_EXE` / `AUDIOCPP_CLI_EXE` | Caminhos customizados dos binários |
 
 ---
 
 ## Uso pela interface e API REST
 
-1. Arraste um arquivo **PDF, EPUB, MD ou TXT** para a zona holográfica (ou clique em **"Testar PDF de exemplo"** para carregar o livrinho de exemplo em 1 clique).
-2. Para PDF ou EPUB, ajuste opcionalmente o **intervalo de páginas/seções** (ótimo para gerar um capítulo de cada vez em livros longos).
-3. Escolha o motor:
-   - **Magpie Turbo**: escolha **Sofia** ou **Aria** (ambas femininas).
-   - **Chatterbox Express**: escolha `fp16` (~79 tok/s T3, recomendado) ou `fp32` (exato), ajuste `Expressão` e opcionalmente envie um WAV de referência de outra voz feminina. **Use apenas voz de referência própria ou com consentimento.**
-4. Deixe o idioma em **Automático** para traduzir apenas trechos em inglês para pt-BR (e não retraduzir parágrafos que já estão em português).
-5. Clique em **INICIAR SÍNTESE NEURAL**. Você pode apertar **▶ Ouvir** em cada trecho assim que ele termina — sem esperar o livro inteiro. O player principal usa Web Audio API para animar o espectro de frequências em tempo real e o botão **Baixar WAV completo** baixa o audiobook unido.
+1. Solte **PDF, EPUB, MD ou TXT** (ou clique **"Testar PDF de exemplo"**) e escolha opcionalmente páginas (PDF) ou seções (EPUB).
+2. Escolha o motor (**OmniVoice Fluido** já vem selecionado).
+3. Escolha o **perfil de voz** no dropdown (clonagem brasileira, seus perfis customizados, Voice Design ou auto voice) e ajuste o **Respiros e pausas** (Sutil por padrão), passos, **Frequência de saída (44,1 kHz ou 48 kHz)** e SR neural.
+4. Deixe **Automático** para traduzir só trechos em inglês. Ajuste `keep_warm` conforme prefira VRAM livre ao final ou modelos quentes para o próximo lote.
+5. Clique em **INICIAR SÍNTESE NEURAL**: os cartões aparecem desde o primeiro segundo, os trechos vão ficando com **player próprio** assim que ficam prontos, e você acompanha timer de 1 s, traduzidos/com áudio, RTFx e VRAM ao vivo.
+6. Para parar: **Cancelar** (cancela o job atual suavemente e rápido) ou **`Parar tudo / GPU`** no canto superior direito (cancela tudo e encerra modelos na hora, independente de `keep_warm`). O botão **Liberar VRAM** descarrega servidores quando estão ociosos.
 
 ### Endpoints HTTP
 
 | Método e rota | Descrição |
 |---|---|
-| `GET /` | Frontend futurista estático (sem dependências externas/CDNs) |
-| `GET /api/system` | Nome da GPU, VRAM usada/total, uso %, temperatura e status do servidor Magpie |
-| `GET /api/sample` | Baixa o PDF de exemplo (`samples/sample_book_en.pdf`) |
-| `POST /api/jobs` | `multipart/form-data`: `file`, `engine` (`magpie`/`chatterbox`), `voice` (`sofia`/`aria`), `lang_mode` (`auto`/`en`/`pt`), `start_page`, `end_page`, `exaggeration`, `precision` (`fp16`/`fp32`), `ref_audio` (opcional) |
-| `GET /api/jobs` | Lista os últimos jobs (histórico lido também do disco) |
-| `GET /api/jobs/{id}` | Status detalhado, progresso, métricas e trechos com URLs de áudio |
-| `GET /api/jobs/{id}/download` | Baixa o `audiobook.wav` mesclado |
-| `GET /api/jobs/{id}/segments/{idx}.wav` | Áudio de um segmento individual |
-| `POST /api/jobs/{id}/cancel` | Cancelamento cooperativo (encerra também o worker Chatterbox ativo) |
-
-Estrutura principal do código:
-
-```text
-app/
-  server.py        # FastAPI, rotas HTTP, polling de GPU via nvidia-smi
-  jobs.py          # Fila única de jobs na GPU, máquina de estágios, anti-swap e persistência
-  engines.py       # MagpieRuntime (servidor persistente HTTP) + tradução em lote via CLI + merge WAV
-  cb_worker.py     # Subprocesso isolado Chatterbox (garante liberação total de VRAM ao sair)
-  t3_fast.py       # Decodificador T3 com CUDA Graph + StaticCache (fp32 exato ou fp16 de KL mínimo)
-  documents.py     # PDF→Markdown (pymupdf4llm), EPUB nativo, MD/TXT, limpeza e chunking
-  language.py      # Detector leve EN vs pt-BR por trecho para "traduzir se necessário"
-  static/          # index.html, style.css, app.js (futurista, animado, 100% offline)
-vendor/cb/         # Loader Python oficial do Space Chatterbox pt-BR (MIT, copyright Resemble AI)
-scripts/           # Geração do PDF de exemplo, benchmark e verificação E2E
-tests/             # Testes unitários (unittest padrão da biblioteca)
-```
+| `GET /` | Frontend futurista estático (100% offline, sem CDNs) |
+| `GET /api/system` | GPU (VRAM, uso %, °C) e status do servidor Magpie |
+| `POST /api/system/free-vram` | Descarrega servidores quando ociosos (409 se houver job rodando) |
+| `POST /api/system/stop-and-free` | **Emergência:** cancela todos os jobs e encerra processos de modelo imediatamente para liberar a VRAM |
+| `POST /api/jobs/cancel_all` | Sinaliza cancelamento em todos os jobs ativos |
+| `GET /api/voice-profiles` | Lista perfis (`profiles`) e grupos de tokens de `instruct` válidos (`instruct_groups`) |
+| `POST /api/voice-profiles` | Cria perfil de clonagem personalizado (`name` + arquivo `audio`, transcrito via Parakeet ASR; retorna 201) |
+| `DELETE /api/voice-profiles/{id}` | Remove um perfil personalizado (perfis built-in não são removíveis) |
+| `POST /api/jobs` | `multipart/form-data`: `file`, `engine` (`omnivoice`/`chatterbox`/`magpie`), `profile_id`, `prosody_mode` (`off`/`subtle`/`moderado`), `sample_rate` (≥44100), `num_steps` (16/32), `use_sr` (bool), `keep_warm` (bool), `instruct` (opcional p/ design), `lang_mode` (`auto`/`en`/`pt`), `start_page`, `end_page`, `voice` (Magpie), `ref_audio` (inline p/ Chatterbox) |
+| `GET /api/jobs` / `GET /api/jobs/{id}` | Lista / detalhe do job (inclui `progress.translated`, `progress.done`, `started_ts`, `stats.breaths_added`, `stats.effective_rtfx`) |
+| `POST /api/jobs/{id}/cancel` | Cancela job específico |
+| `GET /api/jobs/{id}/download` | Baixa `audiobook.wav` completo masterizado |
+| `GET /api/jobs/{id}/segments/{idx}.wav` | Baixa áudio de um segmento |
+| `GET /api/sample` | Baixa o PDF de exemplo |
 
 ---
 
 ## Testes e benchmark reproduzível
 
-Com o app rodando em `http://127.0.0.1:8000` (ou informando `OPENAUDIOBOOK_TEST_URL`):
-
 ```powershell
-# Testes unitários rápidos (sem GPU):
+# Testes unitários (15 testes: idioma, markdown, prosódia sutil, perfis e masterização):
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 
-# Mede throughput quente do Magpie e latência do Riva Translate na sua GPU:
+# Benchmark quente do Magpie (quando usar motor Magpie):
 .venv\Scripts\python.exe scripts\benchmark.py
 
-# Bateria E2E automatizada contra o servidor web (PDF Magpie + PDF Chatterbox anti-swap):
+# E2E contra servidor rodando (aponte OPENAUDIOBOOK_TEST_URL):
 $env:OPENAUDIOBOOK_TEST_URL = "http://127.0.0.1:8000"
-.venv\Scripts\python.exe scripts\run_e2e_checks.py
+.venv\Scripts\python.exe scripts\run_streaming_e2e.py
+.venv\Scripts\python.exe scripts\run_profiles_e2e.py
 ```
-
-A bateria E2E verifica que:
-
-- Um parágrafo em português num PDF em inglês **não** é retraduzido quando `lang_mode=auto`.
-- Os segmentos em inglês são traduzidos para pt-BR pelo Riva Translate.
-- O motor Chatterbox encerra o servidor Magpie, libera VRAM, traduz em lote e produz áudio no subprocesso isolado com `FastT3Decoder`.
-- O WAV completo baixado é um arquivo RIFF válido.
 
 ---
 
-## Limitações conhecidas, licenças e privacidade
-
-- **Formato de saída:** WAV PCM16 mono — **22,05 kHz** para Magpie (taxa nativa do NanoCodec neste checkpoint) e **24 kHz** para Chatterbox. Se quiser MP3/FLAC, converta com `ffmpeg` localmente (ex.: `ffmpeg -i audiobook.wav -codec:a libmp3lame -q:a 2 livro.mp3`). O WAV é intencionalmente sem perdas.
-- **Text normalization de números:** os binários pré-compilados do NeMo-Speech.cpp não trazem o módulo Sparrowhawk TN (`NEMO_SPEECH_WITH_NORM`). Números simples costumam ser lidos corretamente, mas para moedas/datas/abreviações muito específicas em narração editorial, prefira escrever por extenso no texto de entrada.
-- **PDF escaneado (imagem sem camada de texto):** o `pymupdf4llm` avisa sobre OCR (`RapidOCR` não instalado por padrão). PDFs escaneados puros precisam de OCR prévio — PDFs digitais e EPUBs funcionam nativamente.
-- **VRAM de 6 GB:** evite jogos ou outras aplicações pesadas de GPU rodando ao mesmo tempo. O HUD no topo mostra a VRAM real em uso para você acompanhar a margem.
-- **Direitos autorais:** arquivos enviados, capítulos extraídos e audiobooks gerados ficam apenas na sua máquina, na pasta `data/` (ignorada pelo Git). Nenhum texto ou áudio do livro enviado para teste é publicado neste repositório. Respeite a licença dos livros que converter.
-- **Clonagem de voz e ética:** use apenas áudios de referência próprios ou com autorização. O modelo Chatterbox adiciona uma marca d'água imperceptível PerTh nos áudios gerados.
-
-### Licenças
+## Licenças e privacidade
 
 - **Código deste repositório:** [MIT](LICENSE).
-- **Código vendorizado do Chatterbox (`vendor/cb/`):** MIT, Copyright (c) Resemble AI — licença incluída em `vendor/cb/LICENSE-chatterbox.txt` e avisos no topo de cada arquivo.
-- **Pesos dos modelos (baixados separadamente via `bootstrap.ps1`, nunca commitados):**
-  - MagpieTTS Multilingual, NanoCodec, Riva-Translate-4B-Instruct-v2: **NVIDIA Open Model License**.
-  - Chatterbox e Chatterbox Multilingual pt-BR: **MIT**.
-- O runtime **NeMo-Speech.cpp** é distribuído sob licença Apache 2.0 (ver `share/licenses` dentro do pacote extraído em `runtime/`).
+- **Código vendorizado Chatterbox (`vendor/cb/`):** MIT, Copyright (c) Resemble AI — licença em `vendor/cb/LICENSE-chatterbox.txt`.
+- **Pesos e modelos (baixados pelo `bootstrap.ps1`, nunca commitados):**
+  - **OmniVoice (`k2-fsa/OmniVoice`):** código Apache 2.0, **pesos sob licença CC-BY-NC** (NonCommercial, devido a restrições de dados de treino como Emilia). Use para fins pessoais, educacionais e de pesquisa/teste, **não comerciais**.
+  - **MossFormer2 SR 48K:** licença Apache 2.0 (arquivo LICENSE do pacote `MossFormer2-GGUF`).
+  - **Parakeet-TDT 0.6B v3:** licença **CC BY 4.0**.
+  - **Riva Translate 4B Instruct v2, MagpieTTS, NanoCodec:** **NVIDIA Open Model License** (o Magpie card declara "ready for commercial use" — respeite os termos da licença NVIDIA).
+  - **Chatterbox e Chatterbox Multilingual pt-BR:** **MIT** (áudios contêm marca d'água perceptiva PerTh da Resemble AI).
+  - **Runtimes:** `NeMo-Speech.cpp` Apache 2.0 (ver `share/licenses` no pacote) e `audio.cpp` Apache 2.0 (Copyright ShugoAI LLC).
+- **Privacidade:** arquivos enviados, perfis de voz customizados, transcrições e áudios gerados ficam exclusivamente na sua máquina em `data/` (ignorado pelo Git). Nenhum texto, EPUB ou áudio de livro fornecido para teste foi commitado neste repositório. Respeite direitos autorais dos livros convertidos e use clonagem de voz apenas com áudios próprios ou consentimento do falante.
