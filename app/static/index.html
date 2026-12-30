@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OpenAudioBook · Neural PDF/EPUB to pt-BR Voice</title>
-  <link rel="stylesheet" href="/static/style.css?v=6" />
+  <link rel="stylesheet" href="/static/style.css?v=8" />
 </head>
 <body>
   <canvas id="neural-canvas" aria-hidden="true"></canvas>
@@ -114,6 +114,7 @@
           <div class="group-label">Perfis de voz (clonagem BR / descrição / automática)</div>
           <select id="omni-profile-select" class="profile-select"></select>
           <p class="profile-desc" id="profile-desc">Carregando perfis...</p>
+          <div class="mode-warning" id="mode-warning" hidden></div>
 
           <label class="field" id="profile-instruct-box" hidden>
             <span>Atributos Voice Design (instruct — clique nas tags para montar)</span>
@@ -363,6 +364,6 @@
     </footer>
   </div>
 
-  <script src="/static/app.js?v=7"></script>
+  <script src="/static/app.js?v=8"></script>
 </body>
 </html>

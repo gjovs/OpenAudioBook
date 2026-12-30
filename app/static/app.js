@@ -390,6 +390,22 @@
     $("profile-ref-box").hidden = !isClone;
     if (isClone) $("profile-ref-text").textContent = p.ref_text || "(transcrição carregada do servidor)";
     $("delete-profile-btn").hidden = Boolean(p.builtin);
+    const mw = $("mode-warning");
+    if (mw) {
+      if (p.kind === "clone") {
+        mw.className = "mode-warning clone-ok";
+        mw.hidden = false;
+        mw.textContent = "✓ Modo Clonagem: a mesma referência de áudio ancora timbre e sotaque em todos os trechos (sem troca de voz e sem sotaque de Portugal).";
+      } else if (p.kind === "design") {
+        mw.className = "mode-warning";
+        mw.hidden = false;
+        mw.textContent = "⚠ Voice Design usa só texto (sem voice_ref): a voz pode trocar de timbre entre trechos. Evite 'portuguese accent' se quiser sotaque brasileiro — ele puxa sotaque de Portugal. Para voz fixa BR, escolha Sofia Natural (Clonagem).";
+      } else {
+        mw.className = "mode-warning";
+        mw.hidden = false;
+        mw.textContent = "⚠ Voz Automática (auto voice) não trava personagem nem referência de sotaque — a voz e o sotaque podem variar de trecho para trecho. Use apenas para testes rápidos.";
+      }
+    }
   }
 
   async function loadVoiceProfiles(preferId) {
@@ -405,10 +421,10 @@
       }
       sel.innerHTML = "";
       const groups = [
-        { label: "Clonagem — sotaque brasileiro estável (recomendado)", filter: (p) => p.kind === "clone" && p.builtin },
-        { label: "Meus perfis de clonagem", filter: (p) => p.kind === "clone" && !p.builtin },
-        { label: "Voice Design — perfis por descrição (instruct)", filter: (p) => p.kind === "design" },
-        { label: "Voz automática (auto voice)", filter: (p) => p.kind === "auto" },
+        { label: "Clonagem — MESMA voz e sotaque BR fixos (recomendado)", filter: (p) => p.kind === "clone" && p.builtin },
+        { label: "Meus perfis de clonagem — mesma voz fixa", filter: (p) => p.kind === "clone" && !p.builtin },
+        { label: "Voice Design — voz varia entre trechos (instruct)", filter: (p) => p.kind === "design" },
+        { label: "Voz automática — sem voz fixa (só p/ teste)", filter: (p) => p.kind === "auto" },
       ];
       for (const g of groups) {
         const items = state.profiles.filter(g.filter);
@@ -485,7 +501,8 @@
       grp.items.forEach((tag) => {
         const chip = document.createElement("span");
         chip.className = "tag-chip" + (selected.has(tag) ? " on" : "");
-        chip.textContent = tag;
+        chip.textContent = tag === "portuguese accent" ? "portuguese accent (PT-PT)" : tag;
+        if (tag === "portuguese accent") chip.title = "Rótulo 'portuguese accent' no OmniVoice costuma dar sotaque europeu (Portugal), não brasileiro. Para sotaque BR use um perfil de Clonagem BR.";
         chip.title = grp.label;
         chip.addEventListener("click", () => {
           let tokens = parseInstructTokens();

@@ -574,13 +574,14 @@ def _synthesize_with_omnivoice(job: dict) -> None:
         native_sr = 24000
         seg_breaths = 0
 
-        phrases = [] if seg.get("is_heading") or prosody_mode == "off" else split_into_phrases(text, max_words=48)
+        phrases = [] if kind != "clone" or seg.get("is_heading") or prosody_mode == "off" else split_into_phrases(text, max_words=48)
+        seg_seed = 42 + seg["index"] if kind == "clone" else 7
         if len(phrases) <= 1:
             gen_s, _dur_tts, native_sr = fluid_runtime.synthesize_omnivoice(
                 text, native_wav,
                 kind=kind, preset_name=preset_name if kind == "clone" else None,
                 ref_wav=ref_wav, ref_text=ref_text, steps=steps,
-                seed=42 + seg["index"], instruct=instruct if kind == "design" else None,
+                seed=seg_seed, instruct=instruct if kind == "design" else None,
             )
             arr, _ = sf.read(str(native_wav), dtype="float32")
         else:
