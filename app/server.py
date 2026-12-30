@@ -423,6 +423,15 @@ def segment_audio_endpoint(job_id: str, idx: int):
     return FileResponse(str(wav_path), media_type="audio/wav")
 
 
+@app.post("/api/jobs/{job_id}/resume")
+def resume_job_endpoint(job_id: str):
+    try:
+        job = jobs.resume_job(job_id)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve)) from ve
+    return JSONResponse(jobs.public_job(job), status_code=202)
+
+
 @app.post("/api/jobs/{job_id}/cancel")
 def cancel_job_endpoint(job_id: str):
     ok = jobs.request_cancel(job_id)

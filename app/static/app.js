@@ -512,6 +512,27 @@
     } catch (_) {}
   }
 
+  if ($("resume-btn")) {
+    $("resume-btn").addEventListener("click", async () => {
+      const j = state.job;
+      if (!j) return;
+      const rb = $("resume-btn");
+      rb.disabled = true;
+      try {
+        const r = await fetch(`/api/jobs/${encodeURIComponent(j.id)}/resume`, { method: "POST" });
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
+        sessionStorage.setItem("openaudiobook_active_job_id", d.id);
+        acceptJob(d, true);
+        startPolling();
+      } catch (e) {
+        $("form-error").textContent = `Não foi possível retomar: ${e.message}`;
+      } finally {
+        rb.disabled = false;
+      }
+    });
+  }
+
   $("preview-profile-btn").addEventListener("click", () => runProfilePreview(false));
   $("refresh-preview-btn").addEventListener("click", () => runProfilePreview(true));
   document.querySelectorAll(".pspeed-chip").forEach((chip) => {
@@ -1162,6 +1183,8 @@
 
     const active = job.status === "running" || job.status === "queued";
     $("cancel-btn").hidden = !active;
+    const canResume = (job.status === "cancelled" || job.status === "failed" || job.status === "partial") && (job.progress.done || 0) < (job.progress.total || 0);
+    if ($("resume-btn")) $("resume-btn").hidden = !canResume;
     $("start-btn").disabled = active || !state.file;
     $("play-all-btn").disabled = !job.segments.some((s) => s.audio_url) && !job.audio_url;
 

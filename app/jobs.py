@@ -25,6 +25,7 @@ _jobs: dict[str, dict] = {}
 _lock = threading.RLock()
 _queue: queue.Queue[str] = queue.Queue()
 _worker_thread: threading.Thread | None = None
+_active_job_ids: set[str] = set()
 
 
 def _now() -> str:
@@ -296,6 +297,48 @@ def request_cancel(job_id: str) -> bool:
         return True
 
 
+def resume_job(job_id: str) -> dict:
+    """Requeue an existing job from its manifest checkpoint with the exact same profile/config."""
+    with _lock:
+        if job_id in _active_job_ids:
+            raise ValueError("Este job já está em execução neste servidor.")
+        if _active_job_ids:
+            raise ValueError("Há outro job sintetizando na GPU agora. Aguarde ou cancele antes de retomar.")
+        mp = _manifest_path(job_id)
+        if not mp.is_file():
+            raise ValueError("Job não encontrado no disco para retomar.")
+        manifest = json.loads(mp.read_text(encoding="utf-8"))
+        job = dict(manifest)
+        jdir = _job_dir(job_id)
+        resumed_done = 0
+        for seg in job["segments"]:
+            idx = seg["index"]
+            seg_wav = jdir / "segments" / f"seg_{idx:04d}.wav"
+            native_wav = jdir / "native24" / f"seg_{idx:04d}.wav"
+            files_ok = seg_wav.is_file() and seg_wav.stat().st_size > 44 and native_wav.is_file() and native_wav.stat().st_size > 44
+            if seg.get("status") == "done" and files_ok:
+                seg["audio_url"] = f"/api/jobs/{job_id}/segments/{idx}.wav"
+                resumed_done += 1
+            else:
+                if not seg.get("text_ptbr") and not seg.get("needs_translation"):
+                    seg["text_ptbr"] = seg["orig_text"]
+                seg["status"] = "translated" if seg.get("text_ptbr") else "queued"
+        job["cancel_requested"] = False
+        job["error"] = None
+        job["audio_url"] = None
+        job.pop("finished_ts", None)
+        job.pop("finished_at", None)
+        job["status"] = "queued"
+        job["stage"] = "queued"
+        job["stage_label"] = f"Retomando do checkpoint ({resumed_done} trechos já prontos preservados · mesmo perfil {job.get('profile_id')})..."
+        job["resumed_from_checkpoint"] = True
+        _jobs[job_id] = job
+        _save_manifest(job)
+        _ensure_worker()
+        _queue.put(job_id)
+        return job
+
+
 def _ensure_worker() -> None:
     global _worker_thread
     if _worker_thread is None or not _worker_thread.is_alive():
@@ -533,29 +576,32 @@ def _synthesize_with_omnivoice(job: dict) -> None:
     # and pre-warmed before the loop, so no batch ever pays a model reload cost.
     native_dir = jdir / "native24"
     native_dir.mkdir(parents=True, exist_ok=True)
-    synth_wall_sum = 0.0
+    synth_wall_sum = sum(float(s.get("gen_s") or 0.0) for s in job["segments"] if s.get("status") == "done")
     kind_label = {"clone": "clone BR nativo", "design": "voice design", "auto": "auto voice"}[kind]
     import numpy as np
     import soxr as soxr_local
     from .mastering import limit_peaks
 
-    has_en_segments = any(s.get("needs_translation") for s in job["segments"])
+    pending_tr = [s for s in job["segments"] if s.get("needs_translation") and not s.get("text_ptbr")]
     n_segments = len(job["segments"])
 
-    # Phase 1: translate the whole book with NMT ALONE on the GPU, then fully unload
-    # nemo-speech so Riva 4B and OmniVoice never share/page the 6 GB VRAM simultaneously.
-    if has_en_segments:
+    # Phase 1: translate with NMT ALONE on GPU, then fully unload nemo-speech.
+    # On checkpoint resume, segments with text_ptbr already saved skip translation entirely.
+    if pending_tr:
         _set_stage(job, "starting_engine", "Fase 1/2 · Carregando Riva Translate 4B sozinho na GPU...")
         nmt_runtime.ensure_running()
         _ = nmt_runtime.translate("Hello, how are you?", src="en", dst="pt-BR")
-        tr_todo = sum(1 for s in job["segments"] if s.get("needs_translation"))
+        tr_todo = len(pending_tr)
         tr_done_n = 0
         for idx, seg in enumerate(job["segments"]):
             if job.get("cancel_requested"):
                 _mark_cancelled(job)
                 return
-            if not seg.get("needs_translation"):
-                seg["text_ptbr"] = seg["orig_text"]
+            if not seg.get("needs_translation") or seg.get("text_ptbr"):
+                if not seg.get("text_ptbr"):
+                    seg["text_ptbr"] = seg["orig_text"]
+                if seg.get("status") != "done":
+                    seg["status"] = "translated"
                 continue
             seg["status"] = "translating"
             if tr_done_n % 2 == 0 or tr_done_n == tr_todo - 1:
@@ -604,6 +650,12 @@ def _synthesize_with_omnivoice(job: dict) -> None:
         if job.get("cancel_requested"):
             _mark_cancelled(job)
             return
+
+        native_wav_check = native_dir / f"seg_{seg['index']:04d}.wav"
+        seg_wav_check = jdir / "segments" / f"seg_{seg['index']:04d}.wav"
+        if seg.get("status") == "done" and native_wav_check.is_file() and seg_wav_check.is_file():
+            seg["audio_url"] = f"/api/jobs/{job['id']}/segments/{seg['index']}.wav"
+            continue
 
         if not seg.get("text_ptbr"):
             seg["text_ptbr"] = seg["orig_text"]
@@ -787,16 +839,17 @@ def _mark_cancelled(job: dict) -> None:
 def _run_job(job_id: str) -> None:
     with _lock:
         job = _jobs.get(job_id)
-    if not job:
-        return
-    if job.get("cancel_requested"):
-        _mark_cancelled(job)
-        return
-    job["started_ts"] = time.time()
-    job["started_at"] = _now()
-    job["status"] = "running"
-    _save_manifest(job)
+        if not job:
+            return
+        _active_job_ids.add(job_id)
     try:
+        if job.get("cancel_requested"):
+            _mark_cancelled(job)
+            return
+        job["started_ts"] = time.time()
+        job["started_at"] = _now()
+        job["status"] = "running"
+        _save_manifest(job)
         if job["engine"] == "chatterbox":
             _synthesize_with_chatterbox(job)
         elif job["engine"] == "omnivoice":
@@ -804,6 +857,8 @@ def _run_job(job_id: str) -> None:
         else:
             _synthesize_with_magpie(job)
     finally:
+        with _lock:
+            _active_job_ids.discard(job_id)
         # By default never leave models hogging VRAM after a job finishes.
         if os.environ.get("OPENAUDIOBOOK_KEEP_WARM") != "1" and not job.get("keep_warm"):
             try:
