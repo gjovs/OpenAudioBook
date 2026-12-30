@@ -684,7 +684,7 @@
     if (j.stage === "super_resolving") {
       if (!state._srStageStart) state._srStageStart = Date.now() / 1000;
       const avgAudio = doneCount ? ((j.stats.total_audio_s || 0) / doneCount) : 0;
-      const estSrTotal = (avgAudio * Math.max(1, total)) / 4.6 + 30;
+      const estSrTotal = (avgAudio * Math.max(1, total)) / 5.8 + 30;
       return Math.max(0, estSrTotal - (Date.now() / 1000 - state._srStageStart));
     }
     state._srStageStart = null;
@@ -704,7 +704,7 @@
         const trDone = trAll.filter((s) => s.status === "translated" || s.status === "synthesizing" || s.status === "done").length;
         const trRem = Math.max(0, trAll.length - trDone);
         const avgTr = trDone > 3 ? (j.stats.translation_s || 0) / trDone : 1.2;
-        const rtEst = j.num_steps === 32 ? 3.6 : 5.5; // warm clean measured RTFx on <=32-word phrases
+        const rtEst = j.num_steps === 32 ? 3.7 : 5.8; // f16 session options measured warm RTFx on <=32-word phrases
         const wordsArr = segs.map((s) => ((s.text_ptbr || s.orig_text || "").trim().split(/\s+/).filter(Boolean).length)).filter((n) => n > 0);
         const avgWords = wordsArr.length ? wordsArr.reduce((a, b) => a + b, 0) / wordsArr.length : 42;
         const sp = j.speech_speed || 1.0;
@@ -712,7 +712,7 @@
         const genPerSegEst = doneCount >= 3 ? avgGen : Math.max(1.0, estAudioPerSeg / rtEst);
         const synthAllEta = total * (genPerSegEst + 0.5);
         let srAllEta = 0;
-        if (j.use_sr && j.engine === "omnivoice") srAllEta = (estAudioPerSeg * total) / 4.6 + 45;
+        if (j.use_sr && j.engine === "omnivoice") srAllEta = (estAudioPerSeg * total) / 5.8 + 45;
         return trRem * (avgTr + 0.15) + synthAllEta + srAllEta;
     }
 
@@ -725,7 +725,7 @@
     let srTailEta = 0;
     if (j.use_sr && !j.sr_applied && j.engine === "omnivoice") {
       const estTotalAudio = avgAudio * total;
-      srTailEta = estTotalAudio / 4.6 + 45; // SR medido ~4,6× RT + margem de merge
+      srTailEta = estTotalAudio / 5.8 + 45; // SR com janela 16s medido ~6× RT quente + margem de merge
     }
     return segLoopEta + srTailEta;
   }
@@ -1256,7 +1256,9 @@
 
   (async () => {
     await loadHistory();
-    const savedId = sessionStorage.getItem("openaudiobook_active_job_id");
+    const urlJobId = new URLSearchParams(window.location.search).get("job");
+    if (urlJobId) sessionStorage.setItem("openaudiobook_active_job_id", urlJobId);
+    const savedId = urlJobId || sessionStorage.getItem("openaudiobook_active_job_id");
     if (savedId) {
       try {
         const r = await fetch(`/api/jobs/${savedId}`);

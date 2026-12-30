@@ -63,3 +63,35 @@ class TestSrStitchChunks(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFluidOptionsOptimizations(unittest.TestCase):
+    def test_sr_uses_16s_window_option_and_scaled_timeout(self):
+        from unittest.mock import patch
+        import base64
+        from app.fluid_runtime import fluid_runtime
+
+        captured = {}
+        with tempfile.TemporaryDirectory() as td:
+            in_p = Path(td) / "in.wav"
+            out_p = Path(td) / "out.wav"
+            arr = np.zeros(24000 * 2, dtype=np.float32)
+            sf.write(str(in_p), arr, 24000, subtype="PCM_16")
+            sf.write(str(out_p), np.zeros(48000, dtype=np.float32), 48000, subtype="PCM_16")
+            b64 = base64.b64encode(out_p.read_bytes()).decode()
+
+            class FakeResp:
+                status_code = 200
+                def json(self):
+                    return {"audio": b64}
+
+            def fake_post(url, json=None, timeout=None):
+                captured["json"] = json
+                captured["timeout"] = timeout
+                return FakeResp()
+
+            with patch.object(fluid_runtime, "ensure_running"), patch.object(fluid_runtime.session, "post", side_effect=fake_post):
+                fluid_runtime.super_resolve_48k(in_p, Path(td) / "o.wav")
+        self.assertEqual(captured["json"]["request"]["options"]["audio_chunk_duration_sec"], 16.0)
+        self.assertEqual(captured["timeout"][0], 10.0)
+        self.assertGreaterEqual(captured["timeout"][1], 600.0)

@@ -69,7 +69,7 @@ class FluidVoiceRuntime:
             "port": self.port,
             "backend": "cuda",
             "device": 0,
-            "threads": 6,
+            "threads": 8,
             "lazy_load": True,
             "max_loaded_models": 1,
             "models": [
@@ -79,7 +79,11 @@ class FluidVoiceRuntime:
                     "path": str(config.OMNI_GGUF.resolve()).replace("\\", "/"),
                     "task": "tts",
                     "mode": "offline",
-                    "session_options": {"omnivoice.perf_mode": "flash_attention"},
+                    "session_options": {
+                        "omnivoice.perf_mode": "flash_attention",
+                        "omnivoice.generator_weight_type": "f16",
+                        "omnivoice.audio_tokenizer_weight_type": "f16",
+                    },
                 },
                 {
                     "id": "mossformer-sr",
@@ -167,7 +171,7 @@ class FluidVoiceRuntime:
         t0 = time.perf_counter()
         r = self.session.post(
             f"{self.base_url}/v1/tasks/run",
-            json={"model": "mossformer-sr", "request": {"audio": str(Path(in_wav).resolve()).replace("\\", "/")}},
+            json={"model": "mossformer-sr", "request": {"audio": str(Path(in_wav).resolve()).replace("\\", "/"), "options": {"audio_chunk_duration_sec": 16.0}}},
             timeout=(10.0, read_timeout),
         )
         wall = time.perf_counter() - t0

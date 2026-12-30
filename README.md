@@ -345,6 +345,16 @@ Voice Design (`--instruct`) sorteia um timbre novo a cada chamada, o que causa t
 3. O backend sintetiza um texto-âncora em pt-BR com `num_inference_steps=32` (`POST /api/voice-profiles/freeze-design`), transcreve a frase falada com **Parakeet ASR** (alinhamento exato `voice_ref + reference_text`) e salva um perfil customizado de `kind="clone"`, já selecionado na UI, com amostra tocando automaticamente.
 4. Como perfil customizado usa `voice_ref` inline, funciona sem precisar reiniciar o `audiocpp_server`. O perfil congelado pode ser excluído pela lixeira/botão Excluir meu perfil.
 
+### Otimizações de inferência medidas na RTX 2060 6 GB (sessão f16 + SR 16 s)
+
+Testes controlados na mesma GPU (12–16 frases reais do livro, 32 passos, `speed=1,18`, modelo quente, sem NMT na VRAM):
+
+- **Batch nativo `/v1/tasks/batch`:** testado com `B=1` (sequencial), `B=4` e `B=8`. Na Turing (limitada por compute) deu apenas **1,02×–1,05×** de ganho (3,23× RT seq vs 3,29× RT batch 4 e 3,41× RT batch 8) — não foi adotado para manter o código simples.
+- **CUDA Graphs na sm_75:** log do `ggml-cuda` mostra `disabling CUDA graphs due to GPU architecture` (limite da arquitetura Turing no ggml).
+- **Gerador + tokenizer de áudio em FP16 (`session_options`):** `omnivoice.generator_weight_type="f16"` + `omnivoice.audio_tokenizer_weight_type="f16"` (com `omnivoice.perf_mode="flash_attention"` e `threads=8`) subiu o TTS a 32 passos de **3,23× RT → 3,70–3,72× RT (+~15%)**, com pico de VRAM praticamente igual (**~2,64 GB**) e **WER Parakeet menor** (1,3% vs 4,6% em amostra de 4 frases). Pesos Q8_0 em disco são convertidos para FP16 em VRAM, aproveitando os Tensor Cores FP16 da Turing.
+- **SR MossFormer2 com janela interna de 16 s:** `options.audio_chunk_duration_sec = 16` (em vez do default de 4 s para arquivos >20 s) subiu o SR quente medido em 88,4 s de áudio de **5,35× RT → 6,01× RT (+~12%)**. Combinado com o SR externo em blocos de 4 min com crossfade e fallback para `soxr`, fica mais rápido e resistente a timeout. O ETA do frontend usa `5,8× RT` para a fase de SR e `3,7× RT` (32 passos) / `5,8× RT` (16 passos) como pré-estimativa antes dos primeiros áudios.
+- **Link direto para job (`/?job=<job_id>`):** abre o frontend já seguindo o job informado (prioridade sobre o `sessionStorage`).
+
 ### Throughput 16 vs 32 passos e ETA na tela (RTX 2060 6 GB)
 
 Medições **limpas, com GPU exclusiva e modelo já quente** (A/B intercalado de 3 repetições por ponto, frases de 16 e 30 palavras, mesma referência `Clara Livros`):
