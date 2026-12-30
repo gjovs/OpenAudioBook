@@ -21,6 +21,23 @@ _lock = threading.RLock()
 PROFILES_JSON = config.DATA_DIR / "voice_profiles.json"
 REF_DIR = config.DATA_DIR / "voice_refs"
 
+# Exact token sets validated by audio.cpp's OmniVoice prompt_builder.cpp
+INSTRUCT_GROUPS = [
+    {"label": "Gênero", "items": ["female", "male"]},
+    {"label": "Idade", "items": ["child", "teenager", "young adult", "middle-aged", "elderly"]},
+    {"label": "Pitch", "items": ["very low pitch", "low pitch", "moderate pitch", "high pitch", "very high pitch"]},
+    {"label": "Estilo", "items": ["whisper"]},
+    {"label": "Sotaque", "items": ["american accent", "british accent", "australian accent", "canadian accent", "indian accent", "korean accent", "portuguese accent", "russian accent", "japanese accent"]},
+]
+ALLOWED_INSTRUCT_ITEMS = {item for g in INSTRUCT_GROUPS for item in g["items"]}
+
+
+def validate_instruct(text: str) -> None:
+    items = [s.strip().lower() for s in (text or "").split(",") if s.strip()]
+    bad = [s for s in items if s not in ALLOWED_INSTRUCT_ITEMS]
+    if bad:
+        raise ValueError(f"Atributos instruct não suportados pelo OmniVoice: {bad}. Válidos: {sorted(ALLOWED_INSTRUCT_ITEMS)}")
+
 
 def _builtin_profiles() -> list[dict]:
     ref1 = config.PROJECT_ROOT / "refs" / "fem_br_natural_1.wav"
@@ -56,7 +73,7 @@ def _builtin_profiles() -> list[dict]:
             "description": "Voice Design por atributos — voz feminina jovem, tom claro e médio. (Clone BR é mais estável para sotaque; descrição varia estilo/idade.)",
             "ref_wav": "",
             "ref_text": "",
-            "instruct": "female, young adult, moderate pitch, clear voice",
+            "instruct": "female, young adult, moderate pitch",
         },
         {
             "id": "dona_lucia_calma",
@@ -66,7 +83,7 @@ def _builtin_profiles() -> list[dict]:
             "description": "Voice Design por atributos — narradora madura, calma e quente, ideal para leitura tranquila.",
             "ref_wav": "",
             "ref_text": "",
-            "instruct": "female, middle-aged, lower moderate pitch, calm and warm",
+            "instruct": "female, middle-aged, low pitch",
         },
         {
             "id": "voz_sussurro",
@@ -76,7 +93,7 @@ def _builtin_profiles() -> list[dict]:
             "description": "Voice Design por atributos — sussurro suave e delicado (ótimos para textos leves ou relaxamento).",
             "ref_wav": "",
             "ref_text": "",
-            "instruct": "female, soft whisper, gentle, low pitch",
+            "instruct": "female, young adult, whisper",
         },
         {
             "id": "auto_voice",
@@ -154,7 +171,10 @@ def create_custom_clone_profile(name: str, audio_bytes: bytes, ext: str = ".wav"
         raise ValueError("Envie um arquivo de áudio de referência para o perfil.")
 
     clean_ext = ext.lower() if ext and ext.startswith(".") else ".wav"
-    profile_id = "perfil_" + re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:24] + "_" + uuid.uuid4().hex[:5]
+    slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:24] or "voz"
+    if not slug.startswith("perfil"):
+        slug = "perfil_" + slug
+    profile_id = slug + "_" + uuid.uuid4().hex[:5]
     REF_DIR.mkdir(parents=True, exist_ok=True)
     raw_path = REF_DIR / f"{profile_id}_raw{clean_ext}"
     raw_path.write_bytes(audio_bytes)

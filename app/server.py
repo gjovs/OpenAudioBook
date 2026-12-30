@@ -89,6 +89,17 @@ def free_vram_endpoint():
     return {"ok": True, "magpie_server_ready": False}
 
 
+@app.post("/api/system/stop-and-free")
+def stop_and_free_endpoint():
+    return jobs.stop_all_and_free()
+
+
+@app.post("/api/jobs/cancel_all")
+def cancel_all_jobs_endpoint():
+    n = jobs.cancel_all_jobs()
+    return {"ok": True, "cancelled_jobs": n}
+
+
 @app.get("/api/sample")
 def sample_pdf():
     sample = config.PROJECT_ROOT / "samples" / "sample_book_en.pdf"
@@ -114,6 +125,7 @@ async def create_job_endpoint(
     instruct: str = Form(""),
     profile_id: str = Form("sofia_natural"),
     prosody_mode: str = Form("subtle"),
+    keep_warm: bool = Form(False),
     ref_audio: UploadFile | None = File(None),
 ):
     if engine not in ("magpie", "chatterbox", "omnivoice"):
@@ -124,6 +136,12 @@ async def create_job_endpoint(
         raise HTTPException(status_code=400, detail="num_steps deve ser 16 (rápido) ou 32 (qualidade extra).")
     if prosody_mode not in ("off", "subtle", "moderado"):
         raise HTTPException(status_code=400, detail="prosody_mode deve ser off, subtle ou moderado.")
+    if instruct.strip():
+        from .voice_profiles import validate_instruct
+        try:
+            validate_instruct(instruct)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve)) from ve
     if lang_mode not in ("auto", "en", "pt"):
         raise HTTPException(status_code=400, detail="lang_mode inválido.")
     if precision not in ("fp16", "fp32"):
@@ -166,6 +184,7 @@ async def create_job_endpoint(
             instruct=instruct,
             profile_id=profile_id,
             prosody_mode=prosody_mode,
+            keep_warm=keep_warm,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Erro ao processar PDF: {e}") from e
@@ -175,7 +194,8 @@ async def create_job_endpoint(
 
 @app.get("/api/voice-profiles")
 def list_voice_profiles_endpoint():
-    return {"profiles": [public_profile(p) for p in list_profiles()]}
+    from .voice_profiles import INSTRUCT_GROUPS
+    return {"profiles": [public_profile(p) for p in list_profiles()], "instruct_groups": INSTRUCT_GROUPS}
 
 
 @app.post("/api/voice-profiles")
