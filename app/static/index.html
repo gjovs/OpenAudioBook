@@ -37,6 +37,7 @@
           <span id="vram-text">VRAM --/-- MiB</span>
           <span id="gpu-util">GPU --%</span>
           <button type="button" class="free-vram-btn" id="free-vram-btn" title="Descarrega Magpie e Riva Translate da VRAM imediatamente">Liberar VRAM</button>
+          <button type="button" class="stop-all-btn" id="stop-all-btn" title="Cancela todos os jobs ativos (incluindo testes externos) e descarrega modelos da VRAM imediatamente">Parar tudo / GPU</button>
           <span class="engine-pill" id="engine-pill">INICIANDO</span>
         </div>
       </div>
@@ -115,9 +116,13 @@
           <p class="profile-desc" id="profile-desc">Carregando perfis...</p>
 
           <label class="field" id="profile-instruct-box" hidden>
-            <span>Atributos Voice Design (instruct)</span>
+            <span>Atributos Voice Design (instruct — clique nas tags para montar)</span>
             <input type="text" id="profile-instruct" value="" />
           </label>
+          <div id="instruct-chips-box" class="tag-chips-box" hidden>
+            <div id="instruct-chips"></div>
+            <small class="chips-hint">1 valor por categoria (gênero, idade, pitch são mutuamente exclusivos). Sotaque brasileiro mais estável vem da clonagem com referência BR.</small>
+          </div>
           <details class="ref-transcript" id="profile-ref-box" hidden>
             <summary>Ver transcrição exata da referência (reference_text)</summary>
             <p id="profile-ref-text"></p>
@@ -219,6 +224,10 @@
           </div>
         </div>
 
+        <label class="sr-check" style="margin-top:16px;">
+          <input type="checkbox" id="keep-warm" />
+          <span>Manter modelos quentes na GPU após terminar (desmarque para liberar VRAM automaticamente ao fim)</span>
+        </label>
         <div class="cta-row">
           <button type="button" class="btn btn-primary" id="start-btn" disabled>
             <span class="btn-label">INICIAR SÍNTESE NEURAL</span>
@@ -284,6 +293,10 @@
           <div class="pct" id="progress-pct">0%</div>
         </div>
         <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+        <div class="sub-progress-row">
+          <span id="sub-progress">Traduzidos: 0/0 · Com áudio: 0/0</span>
+          <span class="live-timer" id="live-timer">Tempo: 00:00</span>
+        </div>
 
         <div class="metrics-grid">
           <div class="metric-card">
@@ -299,7 +312,7 @@
             <strong class="m-value" id="m-rtfx">--</strong>
           </div>
           <div class="metric-card">
-            <span class="m-label">T3 tok/s</span>
+            <span class="m-label" id="m-toks-label">Últ. trecho</span>
             <strong class="m-value" id="m-toks">--</strong>
           </div>
         </div>

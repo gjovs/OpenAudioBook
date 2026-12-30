@@ -6,6 +6,7 @@
     engine: "omnivoice",
     voice: "sofia",
     profiles: [],
+    instructGroups: [],
     profileId: "sofia_natural",
     job: null,
     pollTimer: null,
@@ -16,6 +17,8 @@
     analyser: null,
     mediaSource: null,
     lastSegSignature: "",
+    renderedJobId: null,
+    instructDirty: false,
   };
 
   const audioEl = $("audio-el");
@@ -360,10 +363,13 @@
     const p = currentProfile();
     if (!p) return;
     state.profileId = p.id;
+    state.instructDirty = false;
     $("profile-desc").textContent = p.description || "";
     const isDesign = p.kind === "design";
     const isClone = p.kind === "clone";
     $("profile-instruct-box").hidden = !isDesign;
+    $("instruct-chips-box").hidden = !isDesign;
+    if (isDesign) setTimeout(renderInstructChips, 0);
     if (isDesign) $("profile-instruct").value = p.instruct || "";
     $("profile-ref-box").hidden = !isClone;
     if (isClone) $("profile-ref-text").textContent = p.ref_text || "(transcrição carregada do servidor)";
@@ -375,6 +381,8 @@
       const r = await fetch("/api/voice-profiles");
       const d = await r.json();
       state.profiles = d.profiles || [];
+      state.instructGroups = d.instruct_groups || [];
+      renderInstructChips();
       const sel = $("omni-profile-select");
       sel.innerHTML = "";
       const groups = [
@@ -446,7 +454,56 @@
     } catch (_) {}
   });
 
+  function parseInstructTokens() {
+    return $("profile-instruct").value.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+  }
+
+  function renderInstructChips() {
+    const box = $("instruct-chips");
+    box.innerHTML = "";
+    const selected = new Set(parseInstructTokens());
+    (state.instructGroups || []).forEach((grp) => {
+      grp.items.forEach((tag) => {
+        const chip = document.createElement("span");
+        chip.className = "tag-chip" + (selected.has(tag) ? " on" : "");
+        chip.textContent = tag;
+        chip.title = grp.label;
+        chip.addEventListener("click", () => {
+          let tokens = parseInstructTokens();
+          if (tokens.includes(tag)) {
+            tokens = tokens.filter((x) => x !== tag);
+          } else {
+            const groupTags = new Set(grp.items);
+            tokens = tokens.filter((x) => !groupTags.has(x));
+            tokens.push(tag);
+          }
+          $("profile-instruct").value = tokens.join(", ");
+          state.instructDirty = true;
+          renderInstructChips();
+        });
+        box.appendChild(chip);
+      });
+    });
+  }
+
+  $("profile-instruct").addEventListener("input", () => { state.instructDirty = true; renderInstructChips(); });
+
   loadVoiceProfiles();
+
+  setInterval(() => {
+    const j = state.job;
+    if (!j || !j.started_ts) {
+      $("live-timer").textContent = "Tempo: 00:00";
+      return;
+    }
+    const end = (j.status === "running" || j.status === "queued") ? (Date.now() / 1000) : (j.finished_ts || Date.now() / 1000);
+    const sec = Math.max(0, Math.floor(end - j.started_ts));
+    const hh = Math.floor(sec / 3600);
+    const mm = Math.floor((sec % 3600) / 60);
+    const ss = sec % 60;
+    const label = hh > 0 ? `${hh}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}` : `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+    $("live-timer").textContent = `Tempo: ${label}`;
+  }, 1000);
   document.querySelectorAll(".pill[data-voice]").forEach((p) => {
     p.addEventListener("click", () => {
       document.querySelectorAll(".pill[data-voice]").forEach((x) => x.classList.remove("active"));
@@ -466,6 +523,19 @@
   $("start-btn").addEventListener("click", async () => {
     if (!state.file) return;
     $("form-error").textContent = "";
+    if (state.engine === "omnivoice") {
+      const prof = currentProfile();
+      if (prof && prof.kind === "design" && state.instructDirty) {
+        const allowed = new Set();
+        state.instructGroups.forEach((g) => g.items.forEach((x) => allowed.add(x)));
+        const toks = $("profile-instruct").value.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+        const bad = toks.filter((x) => !allowed.has(x));
+        if (bad.length) {
+          $("form-error").textContent = "Atributos instruct não suportados: " + bad.join(", ") + ". Use as tags abaixo.";
+          return;
+        }
+      }
+    }
     const fd = new FormData();
     fd.append("file", state.file);
     fd.append("engine", state.engine);
@@ -482,8 +552,12 @@
     fd.append("sample_rate", state.engine === "omnivoice" ? $("sample-rate").value : $("cb-sample-rate").value);
     fd.append("num_steps", $("omni-steps").value);
     fd.append("use_sr", $("use-sr").checked ? "true" : "false");
-    fd.append("instruct", $("profile-instruct").value);
+    const activeProf = currentProfile();
+    const sendInstruct = state.engine === "omnivoice" && activeProf && activeProf.kind === "design" && state.instructDirty
+      ? $("profile-instruct").value : "";
+    fd.append("instruct", sendInstruct);
     fd.append("prosody_mode", $("prosody-mode").value);
+    fd.append("keep_warm", $("keep-warm").checked ? "true" : "false");
     if (state.engine === "chatterbox" && $("ref-audio-input").files[0]) {
       fd.append("ref_audio", $("ref-audio-input").files[0]);
     }
@@ -493,6 +567,7 @@
       const r = await fetch("/api/jobs", { method: "POST", body: fd });
       const data = await r.json();
       if (!r.ok) throw new Error(data.detail || "Falha ao criar job");
+      sessionStorage.setItem("openaudiobook_active_job_id", data.id);
       acceptJob(data, true);
       startPolling();
     } catch (err) {
@@ -503,9 +578,34 @@
 
   $("cancel-btn").addEventListener("click", async () => {
     if (!state.job) return;
+    $("cancel-btn").disabled = true;
+    $("stage-label").textContent = "Cancelando job (interrompendo tradução e voz)...";
     try {
       await fetch(`/api/jobs/${state.job.id}/cancel`, { method: "POST" });
     } catch (_) {}
+    setTimeout(() => { $("cancel-btn").disabled = false; }, 2000);
+  });
+
+  $("stop-all-btn").addEventListener("click", async () => {
+    $("stop-all-btn").disabled = true;
+    try {
+      const r = await fetch("/api/system/stop-and-free", { method: "POST" });
+      const d = await r.json();
+      $("np-sub").textContent = `Parar tudo: ${d.cancelled_jobs || 0} job(s) cancelado(s) e VRAM liberada.`;
+      setTimeout(pollSystem, 1500);
+      setTimeout(pollSystem, 4000);
+      if (state.job && (state.job.status === "running" || state.job.status === "queued")) {
+        setTimeout(async () => {
+          try {
+            const jr = await fetch(`/api/jobs/${state.job.id}`);
+            if (jr.ok) acceptJob(await jr.json(), false);
+            loadHistory();
+          } catch (_) {}
+        }, 2500);
+      }
+    } catch (_) {} finally {
+      setTimeout(() => { $("stop-all-btn").disabled = false; }, 2500);
+    }
   });
 
   $("play-all-btn").addEventListener("click", () => playFullOrQueue());
@@ -517,6 +617,7 @@
       const r = await fetch(`/api/jobs/${id}`);
       if (!r.ok) return;
       const job = await r.json();
+      sessionStorage.setItem("openaudiobook_active_job_id", job.id);
       acceptJob(job, true);
       if (job.status === "running" || job.status === "queued") startPolling();
     } catch (_) {}
@@ -524,14 +625,15 @@
 
   function list_reset_cards() {
     const list = $("segments-list");
-    list.innerHTML = `<div class="empty-state" id="empty-state"><div class="empty-pulse"></div><p>Carregando trechos...</p></div>`;
+    list.querySelectorAll(".seg-card").forEach((el) => el.remove());
   }
 
   function acceptJob(job, resetAudio) {
+    const jobChanged = state.renderedJobId !== job.id;
     state.job = job;
-    if (resetAudio) {
-      state.lastSegSignature = "";
+    if (resetAudio || jobChanged) {
       list_reset_cards();
+      state.lastSegSignature = "";
       audioEl.pause();
       audioEl.removeAttribute("src");
       audioEl.load();
@@ -581,9 +683,11 @@
     const existingIdxs = new Set(segs.map((s) => s.index));
 
     $("empty-state") && $("empty-state").remove();
+    const cardMap = new Map();
+    list.querySelectorAll(".seg-card").forEach((el) => cardMap.set(Number(el.dataset.segIdx), el));
     segs.forEach((s) => {
       const cardSig = `${s.status}|${s.audio_url || ""}|${(s.text_ptbr || "").length}|${s.gen_s || ""}|${s.t3_tok_s || ""}|${s.breaths || 0}`;
-      let card = list.querySelector(`.seg-card[data-seg-idx="${s.index}"]`);
+      let card = cardMap.get(s.index) || null;
       if (!card) {
         card = document.createElement("div");
         card.dataset.segIdx = String(s.index);
@@ -630,9 +734,6 @@
       });
     });
 
-    list.querySelectorAll(".seg-card").forEach((el) => {
-      if (!existingIdxs.has(Number(el.dataset.segIdx))) el.remove();
-    });
     highlightPlayingCard();
   }
 
@@ -645,13 +746,22 @@
   }
 
   function renderJob(job) {
-    $("stage-label").textContent = job.stage_label || job.status;
+    const stLabel = $("stage-label");
+    stLabel.classList.toggle("error", job.status === "failed");
+    stLabel.textContent = job.error ? `${job.stage_label}: ${job.error}` : (job.stage_label || job.status);
+    if ($("sub-progress")) $("sub-progress").textContent = `Traduzidos: ${job.progress.translated}/${job.progress.total} · Com áudio: ${job.progress.done}/${job.progress.total}`;
     $("progress-pct").textContent = `${job.progress.pct}%`;
     $("progress-fill").style.width = `${job.progress.pct}%`;
     $("m-done").textContent = `${job.progress.done} / ${job.progress.total}`;
     $("m-audio").textContent = fmtMMSS(job.stats.total_audio_s);
-    $("m-rtfx").textContent = job.stats.effective_rtfx ? `${job.stats.effective_rtfx}x RT` : "--";
-    $("m-toks").textContent = job.stats.avg_t3_tok_s ? `${Math.round(job.stats.avg_t3_tok_s)}` : (job.engine === "chatterbox" && job.segments.some((s) => s.t3_tok_s) ? `${Math.round(job.segments.filter((s) => s.t3_tok_s).slice(-1)[0].t3_tok_s)}` : "--");
+    $("m-rtfx").textContent = job.stats.effective_rtfx ? `${job.stats.effective_rtfx}x RT` : (job.stats.last_rtfx ? `${job.stats.last_rtfx}x RT` : "--");
+    if (job.engine === "chatterbox") {
+      $("m-toks-label").textContent = "T3 tok/s";
+      $("m-toks").textContent = job.stats.avg_t3_tok_s ? `${Math.round(job.stats.avg_t3_tok_s)}` : "--";
+    } else {
+      $("m-toks-label").textContent = "Últ. trecho";
+      $("m-toks").textContent = job.stats.last_rtfx ? `${job.stats.last_rtfx}x RT` : "--";
+    }
 
     const active = job.status === "running" || job.status === "queued";
     $("cancel-btn").hidden = !active;
@@ -711,20 +821,18 @@
   }
 
   (async () => {
-    const jobs = await loadHistory();
-    const running = jobs.find((j) => j.status === "running" || j.status === "queued");
-    if (running) {
+    await loadHistory();
+    const savedId = sessionStorage.getItem("openaudiobook_active_job_id");
+    if (savedId) {
       try {
-        const r = await fetch(`/api/jobs/${running.id}`);
+        const r = await fetch(`/api/jobs/${savedId}`);
         if (r.ok) {
-          acceptJob(await r.json(), true);
-          startPolling();
+          const job = await r.json();
+          acceptJob(job, true);
+          if (job.status === "running" || job.status === "queued") startPolling();
+        } else {
+          sessionStorage.removeItem("openaudiobook_active_job_id");
         }
-      } catch (_) {}
-    } else if (jobs.length) {
-      try {
-        const r = await fetch(`/api/jobs/${jobs[0].id}`);
-        if (r.ok) acceptJob(await r.json(), true);
       } catch (_) {}
     }
   })();
