@@ -24,6 +24,7 @@
     segFilter: "",
     followJob: true,
     listPaused: false,
+    pollGen: 0,
   };
 
   const audioEl = $("audio-el");
@@ -226,6 +227,16 @@
       playFullOrQueue();
     }
   });
+
+  function hasSelectionInside(el) {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false;
+    try {
+      return el.contains(sel.getRangeAt(0).commonAncestorContainer);
+    } catch (_) {
+      return false;
+    }
+  }
 
   function highlightPlayingCard() {
     document.querySelectorAll(".seg-card").forEach((el) => {
@@ -743,7 +754,9 @@
       if (!pageSet.has(idx)) {
         const a = el.querySelector("audio");
         const isPlaying = a && !a.paused;
-        if (!isPlaying) { el.remove(); cardMap.delete(idx); }
+        if (!isPlaying && !hasSelectionInside(el) && !el.contains(document.activeElement)) {
+          el.remove(); cardMap.delete(idx);
+        }
       }
     }
 
@@ -770,6 +783,7 @@
       anchor = card;
 
       if (card.dataset.renderSig === cardSig) continue;
+      if (card.parentNode === list && (hasSelectionInside(card) || card.contains(document.activeElement))) continue;
       card.dataset.renderSig = cardSig;
 
       const stClass = `st-${s.status}`;
@@ -840,6 +854,18 @@
     state.followJob = Boolean(e.target.checked);
     if (state.job) renderSegments(state.job.segments);
   });
+  $("segments-list").addEventListener("pointerdown", () => {
+    if (state.followJob) {
+      state.followJob = false;
+      if ($("follow-job-check")) $("follow-job-check").checked = false;
+    }
+  }, true);
+  $("segments-list").addEventListener("focusin", () => {
+    if (state.followJob) {
+      state.followJob = false;
+      if ($("follow-job-check")) $("follow-job-check").checked = false;
+    }
+  }, true);
   $("pause-list-btn").addEventListener("click", () => {
     state.listPaused = !state.listPaused;
     $("pause-list-btn").textContent = state.listPaused ? "▶ Retomar lista" : "⏸ Pausar lista";
@@ -891,6 +917,7 @@
   }
 
   function stopPolling() {
+    state.pollGen = (state.pollGen || 0) + 1;
     if (state.pollTimer) {
       clearTimeout(state.pollTimer);
       clearInterval(state.pollTimer);
@@ -900,34 +927,44 @@
 
   function startPolling() {
     stopPolling();
+    const gen = state.pollGen;
     const targetJobId = state.job ? state.job.id : null;
+    if (!targetJobId) return;
+
+    const scheduleNext = (ms) => {
+      if (gen !== state.pollGen) return;
+      state.pollTimer = setTimeout(tick, ms);
+    };
+
     const tick = async () => {
-      if (!state.job || state.job.id !== targetJobId) return;
+      if (gen !== state.pollGen || !state.job || state.job.id !== targetJobId) return;
       const requestedId = targetJobId;
+      const ctrl = new AbortController();
+      const abortTimer = setTimeout(() => ctrl.abort(), 8000);
       try {
-        const r = await fetch(`/api/jobs/${requestedId}`);
-        if (!r.ok) return;
+        const r = await fetch(`/api/jobs/${requestedId}`, { signal: ctrl.signal });
+        clearTimeout(abortTimer);
+        if (!r.ok) { scheduleNext(2000); return; }
         const job = await r.json();
-        // Never overwrite view if user switched to another job while fetch was in flight
-        if (!state.job || state.job.id !== requestedId) return;
+        // Generation or job mismatch after await: stale chain must never reschedule or render
+        if (gen !== state.pollGen || !state.job || state.job.id !== requestedId) return;
         acceptJob(job, false);
         if (job.status === "running" || job.status === "queued") {
-          state.pollTimer = setTimeout(tick, 1200);
+          scheduleNext(1200);
         } else {
           state.pollTimer = null;
           $("start-btn").disabled = !state.file;
           loadHistory();
         }
       } catch (_) {
-        if (state.job && state.job.id === requestedId) {
-          state.pollTimer = setTimeout(tick, 2000);
+        clearTimeout(abortTimer);
+        if (gen === state.pollGen && state.job && state.job.id === requestedId) {
+          scheduleNext(2000);
         }
       }
     };
-    const current = state.job;
-    if (current && (current.status === "running" || current.status === "queued")) {
-      state.pollTimer = setTimeout(tick, 600);
-    }
+
+    scheduleNext(500);
   }
 
   async function loadHistory() {
