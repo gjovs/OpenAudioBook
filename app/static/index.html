@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OpenAudioBook · Neural PDF/EPUB to pt-BR Voice</title>
-  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/style.css?v=5" />
 </head>
 <body>
   <canvas id="neural-canvas" aria-hidden="true"></canvas>
@@ -321,6 +321,16 @@
           <h3>Stream de narração em tempo real</h3>
           <button class="btn btn-mini" id="play-all-btn" type="button" disabled>▶ Tocar audiobook</button>
         </div>
+        <div class="seg-pager-bar">
+          <div class="pager-btns">
+            <button type="button" class="btn btn-mini" id="seg-prev-btn" title="Página anterior">◀</button>
+            <span id="seg-page-info" class="pager-info">0–0 / 0</span>
+            <button type="button" class="btn btn-mini" id="seg-next-btn" title="Próxima página">▶</button>
+          </div>
+          <input type="text" id="seg-filter-input" class="seg-filter" placeholder="Filtrar trecho por texto ou #" />
+          <label class="follow-label"><input type="checkbox" id="follow-job-check" checked /> Acompanhar</label>
+          <button type="button" class="btn btn-mini" id="pause-list-btn">⏸ Pausar lista</button>
+        </div>
         <div class="segments-list" id="segments-list">
           <div class="empty-state" id="empty-state">
             <div class="empty-pulse"></div>
@@ -353,6 +363,6 @@
     </footer>
   </div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>

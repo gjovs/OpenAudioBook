@@ -422,3 +422,11 @@ input[type="range"] { accent-color: var(--cyan); cursor: pointer; }
   font-family: var(--mono); font-size: 10px; padding: 2px 8px; cursor: pointer;
 }
 .stop-all-btn:hover { background: rgba(255, 62, 110, 0.25); box-shadow: 0 0 14px rgba(255,62,110,0.3); }
+
+.seg-pager-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+.pager-btns { display: flex; align-items: center; gap: 6px; }
+.pager-info { min-width: 86px; text-align: center; color: var(--cyan); }
+.seg-filter { flex: 1; min-width: 140px; background: rgba(3,10,24,0.9); color: var(--text); border: 1px solid rgba(0,245,255,0.25); border-radius: 8px; padding: 6px 9px; font-size: 11.5px; }
+.follow-label { display: flex; align-items: center; gap: 4px; cursor: pointer; font-size: 11px; }
+.follow-label input { accent-color: var(--cyan); }
+.segments-list { min-height: 180px; }

@@ -19,6 +19,11 @@
     lastSegSignature: "",
     renderedJobId: null,
     instructDirty: false,
+    segPage: 0,
+    segPageSize: 30,
+    segFilter: "",
+    followJob: true,
+    listPaused: false,
   };
 
   const audioEl = $("audio-el");
@@ -384,6 +389,9 @@
       state.instructGroups = d.instruct_groups || [];
       renderInstructChips();
       const sel = $("omni-profile-select");
+      if (document.activeElement === sel && preferId === undefined) {
+        return;
+      }
       sel.innerHTML = "";
       const groups = [
         { label: "Clonagem — sotaque brasileiro estável (recomendado)", filter: (p) => p.kind === "clone" && p.builtin },
@@ -618,8 +626,9 @@
       if (!r.ok) return;
       const job = await r.json();
       sessionStorage.setItem("openaudiobook_active_job_id", job.id);
+      stopPolling();
       acceptJob(job, true);
-      if (job.status === "running" || job.status === "queued") startPolling();
+      startPolling();
     } catch (_) {}
   });
 
@@ -632,6 +641,10 @@
     const jobChanged = state.renderedJobId !== job.id;
     state.job = job;
     if (resetAudio || jobChanged) {
+      state.listPaused = false;
+      if ($("pause-list-btn")) $("pause-list-btn").textContent = "⏸ Pausar lista";
+      state.followJob = job.status === "running" || job.status === "queued";
+      state.segPage = 0;
       list_reset_cards();
       state.lastSegSignature = "";
       audioEl.pause();
@@ -679,27 +692,84 @@
   }, true);
 
   function renderSegments(segs) {
+    if (state.listPaused) return;
     const list = $("segments-list");
-    const existingIdxs = new Set(segs.map((s) => s.index));
+
+    // Filter segments (by text or segment number)
+    const q = state.segFilter.trim().toLowerCase();
+    const filtered = q
+      ? segs.filter((s) => {
+          if (String(s.index + 1) === q) return true;
+          return (s.text_ptbr || "").toLowerCase().includes(q) ||
+                 (s.orig_text || "").toLowerCase().includes(q) ||
+                 (s.chapter || "").toLowerCase().includes(q);
+        })
+      : segs;
+
+    const pageSize = state.segPageSize;
+    const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+
+    if (state.followJob) {
+      // Follow page containing the most recent active/done segment in the filtered list
+      let targetIdx = 0;
+      for (let i = filtered.length - 1; i >= 0; i--) {
+        const st = filtered[i].status;
+        if (st === "synthesizing" || st === "translating" || st === "done") { targetIdx = i; break; }
+      }
+      state.segPage = Math.min(totalPages - 1, Math.floor(targetIdx / pageSize));
+    } else {
+      state.segPage = Math.max(0, Math.min(state.segPage, totalPages - 1));
+    }
+
+    const startIdx = state.segPage * pageSize;
+    const pageItems = filtered.slice(startIdx, startIdx + pageSize);
+    const pageSet = new Set(pageItems.map((s) => s.index));
 
     $("empty-state") && $("empty-state").remove();
+
+    $("seg-page-info").textContent = filtered.length
+      ? `${startIdx + 1}–${Math.min(startIdx + pageSize, filtered.length)} / ${filtered.length}`
+      : `0 / ${segs.length} (filtro)`;
+    $("seg-prev-btn").disabled = state.segPage <= 0;
+    $("seg-next-btn").disabled = state.segPage >= totalPages - 1;
+    $("follow-job-check").checked = state.followJob;
+
+    // Map existing cards once (O(N))
     const cardMap = new Map();
     list.querySelectorAll(".seg-card").forEach((el) => cardMap.set(Number(el.dataset.segIdx), el));
-    segs.forEach((s) => {
+
+    // Remove cards outside current page UNLESS their native audio is currently playing
+    for (const [idx, el] of cardMap.entries()) {
+      if (!pageSet.has(idx)) {
+        const a = el.querySelector("audio");
+        const isPlaying = a && !a.paused;
+        if (!isPlaying) { el.remove(); cardMap.delete(idx); }
+      }
+    }
+
+    // Render or insert page cards in order using insertBefore (never moves existing playing nodes)
+    let anchor = null;
+    for (const s of pageItems) {
       const cardSig = `${s.status}|${s.audio_url || ""}|${(s.text_ptbr || "").length}|${s.gen_s || ""}|${s.t3_tok_s || ""}|${s.breaths || 0}`;
       let card = cardMap.get(s.index) || null;
+
       if (!card) {
         card = document.createElement("div");
         card.dataset.segIdx = String(s.index);
         card.className = "seg-card" + (s.is_heading ? " is-heading" : "");
-        // Insert in order without touching existing cards
-        const nextCard = Array.from(list.querySelectorAll(".seg-card"))
-          .find((el) => Number(el.dataset.segIdx) > s.index);
-        if (nextCard) list.insertBefore(card, nextCard);
-        else list.appendChild(card);
       }
-      // Never rebuild an unchanged card: avoids destroying native audio or click targets mid-click.
-      if (card.dataset.renderSig === cardSig) return;
+
+      // Position card right after anchor without moving any actively playing <audio>
+      const refNode = anchor ? anchor.nextSibling : list.firstElementChild;
+      const playingInCard = card.querySelector("audio") && !card.querySelector("audio").paused;
+      if (card.parentNode !== list) {
+        list.insertBefore(card, refNode || null);
+      } else if (refNode !== card && !playingInCard) {
+        list.insertBefore(card, refNode || null);
+      }
+      anchor = card;
+
+      if (card.dataset.renderSig === cardSig) continue;
       card.dataset.renderSig = cardSig;
 
       const stClass = `st-${s.status}`;
@@ -711,7 +781,7 @@
       if (s.breaths) metaParts.push(`${s.breaths} respiro(s)`);
       const origHtml = s.needs_translation && s.text_ptbr ? `<p class="seg-text orig">EN: ${escapeHtml(s.orig_text)}</p>` : "";
       const audioHtml = s.audio_url
-        ? `<div class="seg-audio-wrap"><audio class="seg-native-audio" controls preload="metadata" src="${s.audio_url}"></audio></div>`
+        ? `<div class="seg-audio-wrap"><audio class="seg-native-audio" controls preload="none" src="${s.audio_url}"></audio></div>`
         : "";
       card.innerHTML = `
         <div class="seg-top">
@@ -732,10 +802,49 @@
           highlightPlayingCard();
         });
       });
-    });
+    }
+
+    if (!filtered.length) {
+      let note = list.querySelector(".seg-filter-empty");
+      if (!note) {
+        note = document.createElement("div");
+        note.className = "seg-filter-empty empty-state";
+        note.textContent = "Nenhum trecho encontrado para este filtro.";
+        list.appendChild(note);
+      }
+    } else {
+      const note = list.querySelector(".seg-filter-empty");
+      if (note) note.remove();
+    }
 
     highlightPlayingCard();
   }
+
+  $("seg-prev-btn").addEventListener("click", () => {
+    state.followJob = false;
+    state.segPage = Math.max(0, state.segPage - 1);
+    if (state.job) renderSegments(state.job.segments);
+  });
+  $("seg-next-btn").addEventListener("click", () => {
+    state.followJob = false;
+    state.segPage += 1;
+    if (state.job) renderSegments(state.job.segments);
+  });
+  $("seg-filter-input").addEventListener("input", (e) => {
+    state.segFilter = e.target.value || "";
+    state.followJob = false;
+    state.segPage = 0;
+    if (state.job) renderSegments(state.job.segments);
+  });
+  $("follow-job-check").addEventListener("change", (e) => {
+    state.followJob = Boolean(e.target.checked);
+    if (state.job) renderSegments(state.job.segments);
+  });
+  $("pause-list-btn").addEventListener("click", () => {
+    state.listPaused = !state.listPaused;
+    $("pause-list-btn").textContent = state.listPaused ? "▶ Retomar lista" : "⏸ Pausar lista";
+    if (!state.listPaused && state.job) renderSegments(state.job.segments);
+  });
 
   function escapeHtml(str) {
     return String(str || "")
@@ -781,23 +890,44 @@
     renderSegments(job.segments);
   }
 
+  function stopPolling() {
+    if (state.pollTimer) {
+      clearTimeout(state.pollTimer);
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
   function startPolling() {
-    if (state.pollTimer) clearInterval(state.pollTimer);
-    state.pollTimer = setInterval(async () => {
-      if (!state.job) return;
+    stopPolling();
+    const targetJobId = state.job ? state.job.id : null;
+    const tick = async () => {
+      if (!state.job || state.job.id !== targetJobId) return;
+      const requestedId = targetJobId;
       try {
-        const r = await fetch(`/api/jobs/${state.job.id}`);
+        const r = await fetch(`/api/jobs/${requestedId}`);
         if (!r.ok) return;
         const job = await r.json();
+        // Never overwrite view if user switched to another job while fetch was in flight
+        if (!state.job || state.job.id !== requestedId) return;
         acceptJob(job, false);
-        if (job.status !== "running" && job.status !== "queued") {
-          clearInterval(state.pollTimer);
+        if (job.status === "running" || job.status === "queued") {
+          state.pollTimer = setTimeout(tick, 1200);
+        } else {
           state.pollTimer = null;
           $("start-btn").disabled = !state.file;
           loadHistory();
         }
-      } catch (_) {}
-    }, 1200);
+      } catch (_) {
+        if (state.job && state.job.id === requestedId) {
+          state.pollTimer = setTimeout(tick, 2000);
+        }
+      }
+    };
+    const current = state.job;
+    if (current && (current.status === "running" || current.status === "queued")) {
+      state.pollTimer = setTimeout(tick, 600);
+    }
   }
 
   async function loadHistory() {
@@ -805,6 +935,10 @@
       const r = await fetch("/api/jobs");
       const d = await r.json();
       const sel = $("history-select");
+      if (document.activeElement === sel) {
+        setTimeout(loadHistory, 2500);
+        return;
+      }
       const prev = sel.value;
       sel.innerHTML = `<option value="">Histórico de audiobooks...</option>`;
       (d.jobs || []).forEach((j) => {
