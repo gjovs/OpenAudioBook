@@ -696,16 +696,43 @@ def _synthesize_with_omnivoice(job: dict) -> None:
         job["breaths_added"] = job.get("breaths_added", 0) + master_breaths
     _save_manifest(job)
 
+    master_arr_read, native_rate = sf.read(str(master_native), dtype="float32")
     if job.get("use_sr", True) and len(done_segs) > 0:
-        _set_stage(job, "super_resolving", "Super-resolução neural MossFormer2 SR (restaurando frequências acima de 12 kHz)...")
+        _set_stage(job, "super_resolving", "Super-resolução neural MossFormer2 SR em blocos (com crossfade)...")
         fluid_runtime.unload_models(["omnivoice"])
-        sr48 = jdir / "master_sr48.wav"
-        job["sr_s"] = round(fluid_runtime.super_resolve_48k(master_native, sr48), 2)
-        job["sr_applied"] = True
-        sr_arr, sr_rate = sf.read(str(sr48), dtype="float32")
-        final_arr = resample_mastered(sr_arr, sr_rate, target_sr)
+        from .mastering import stitch_sr_chunks
+
+        def _sr_fn(in_p, out_p):
+            w_s = fluid_runtime.super_resolve_48k(in_p, out_p)
+            return sf.read(str(out_p), dtype="float32")
+
+        t_sr0 = time.perf_counter()
+
+        def _sr_prog(done_c, total_c):
+            if done_c % 2 == 0 or done_c == total_c:
+                _set_stage(job, "super_resolving", f"Super-resolução neural MossFormer2 SR · bloco {done_c}/{total_c} ({round(done_c/total_c*100)}%)...")
+                _save_manifest(job)
+
+        try:
+            sr_arr, failed_chunks = stitch_sr_chunks(
+                master_arr_read, native_rate, 48000, _sr_fn,
+                chunk_sec=240.0, overlap_sec=1.0, on_progress=_sr_prog,
+                work_dir=jdir / "sr_work",
+            )
+            job["sr_s"] = round(time.perf_counter() - t_sr0, 2)
+            job["sr_failed_chunks"] = failed_chunks
+            job["sr_applied"] = failed_chunks == 0
+            if failed_chunks == 0 and len(sr_arr) > 0:
+                final_arr = resample_mastered(sr_arr, 48000, target_sr)
+            else:
+                final_arr = resample_mastered(master_arr_read, native_rate, target_sr)
+                job["sr_applied"] = False
+                job["sr_fallback_reason"] = f"{failed_chunks} bloco(s) do SR falharam; fallback para soxr VHQ"
+        except Exception as sr_err:
+            job["sr_applied"] = False
+            job["sr_fallback_reason"] = f"SR abortado ({str(sr_err)[:120]}); fallback automático para soxr VHQ"
+            final_arr = resample_mastered(master_arr_read, native_rate, target_sr)
     else:
-        master_arr_read, native_rate = sf.read(str(master_native), dtype="float32")
         final_arr = resample_mastered(master_arr_read, native_rate, target_sr)
 
     sf.write(str(jdir / "audiobook.wav"), final_arr, target_sr, subtype="PCM_16")

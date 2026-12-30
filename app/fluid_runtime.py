@@ -162,11 +162,13 @@ class FluidVoiceRuntime:
 
     def super_resolve_48k(self, in_wav: Path, out_wav: Path) -> float:
         self.ensure_running()
+        dur_s = float(sf.info(str(in_wav)).duration) if Path(in_wav).is_file() else 60.0
+        read_timeout = max(600.0, dur_s * 2.5)
         t0 = time.perf_counter()
         r = self.session.post(
             f"{self.base_url}/v1/tasks/run",
             json={"model": "mossformer-sr", "request": {"audio": str(Path(in_wav).resolve()).replace("\\", "/")}},
-            timeout=180,
+            timeout=(10.0, read_timeout),
         )
         wall = time.perf_counter() - t0
         if r.status_code != 200:

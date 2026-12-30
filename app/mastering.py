@@ -11,6 +11,8 @@ Pure numpy/scipy DSP (runs in milliseconds per segment on CPU):
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 from scipy.ndimage import maximum_filter1d, minimum_filter1d
 
@@ -99,3 +101,76 @@ def resample_mastered(y: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray
     else:
         out = soxr.resample(y, orig_sr, target_sr, quality="VHQ").astype(np.float32)
     return limit_peaks(out, target_sr, ceiling=0.89)
+
+
+def stitch_sr_chunks(
+    y: np.ndarray,
+    sr_in: int,
+    sr_out: int,
+    chunk_fn,
+    chunk_sec: float = 240.0,
+    overlap_sec: float = 1.0,
+    on_progress=None,
+    work_dir=None,
+) -> tuple[np.ndarray, int]:
+    """Run chunk_fn(in_wav_path, out_wav_path) -> (out_arr, out_sr) per overlapping chunk.
+
+    Overlaps in input by overlap_sec and equal-power crossfades outputs so seams are smooth.
+    Returns (stitched_audio, failed_chunk_count).
+    """
+    import soundfile as sf
+
+    total = len(y)
+    if total == 0:
+        return np.zeros(0, dtype=np.float32), 0
+    ov = max(1, int(overlap_sec * sr_in))
+    step = max(ov + 1, int(chunk_sec * sr_in))
+    starts = list(range(0, total, step))
+    if starts and total - starts[-1] < ov * 2 and len(starts) > 1:
+        starts.pop()
+    n_chunks = len(starts)
+    work_dir = Path(work_dir) if work_dir else None
+    if work_dir is not None:
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+    pieces: list[np.ndarray] = []
+    failed = 0
+    tmp_in = work_dir / "sr_chunk_in.wav" if work_dir else None
+    tmp_out = work_dir / "sr_chunk_out.wav" if work_dir else None
+
+    for idx, s in enumerate(starts):
+        e = min(total, s + step + ov)
+        seg = y[s:e]
+        out_arr = None
+        out_sr = sr_out
+        if chunk_fn is not None and tmp_in is not None:
+            try:
+                sf.write(str(tmp_in), seg, sr_in, subtype="PCM_16")
+                out_arr, out_sr = chunk_fn(tmp_in, tmp_out)
+                if out_arr is None or len(out_arr) == 0 or not np.all(np.isfinite(out_arr)):
+                    out_arr = None
+            except Exception:
+                out_arr = None
+        if out_arr is None:
+            import soxr
+            out_arr = soxr.resample(seg, sr_in, sr_out, quality="VHQ").astype(np.float32)
+            out_sr = sr_out
+            failed += 1
+        pieces.append(np.asarray(out_arr, dtype=np.float32))
+        if on_progress is not None:
+            on_progress(idx + 1, n_chunks)
+
+    cross_n = max(1, int(overlap_sec * sr_out))
+    merged = pieces[0]
+    for nxt in pieces[1:]:
+        n_ov = min(cross_n, len(merged), len(nxt))
+        if n_ov <= 0:
+            merged = np.concatenate([merged, nxt])
+            continue
+        # Equal-power crossfade for smooth overlap of correlated speech
+        t = np.linspace(0.0, np.pi / 2, n_ov, dtype=np.float32)
+        fade_out = np.cos(t)
+        fade_in = np.sin(t)
+        blended = merged[-n_ov:] * fade_out + nxt[:n_ov] * fade_in
+        merged = np.concatenate([merged[:-n_ov], blended, nxt[n_ov:]])
+    return merged, failed
