@@ -347,11 +347,13 @@ Voice Design (`--instruct`) sorteia um timbre novo a cada chamada, o que causa t
 
 ### Throughput 16 vs 32 passos e ETA na tela (RTX 2060 6 GB)
 
-Medido no job real `20261230_040345_69ffc0` (32 passos, `Clara Livros`, `speed=1,08`, Riva 4B e OmniVoice simultâneos na mesma placa de 6 GB, VRAM ~5,55 GB usada):
+Medições **limpas, com GPU exclusiva e modelo já quente** (A/B intercalado de 3 repetições por ponto, frases de 16 e 30 palavras, mesma referência `Clara Livros`):
 
-- **16 passos:** ~**4,3–6,4× RT** de síntese TTS pura (média de segmentos reais; trechos curtos/médios sobem para ~6,3–6,4× RT). Tradução Riva quente cai para **~0,7–1,8 s/trecho** quando não há pressão de VRAM.
-- **32 passos:** caiu para **~1,13–1,34× RT** médio de TTS puro (segmentos longos de 58–78 palavras caíram a **0,85–0,99× RT** — cerca de 27–33 s de TTS por segmento). Na RTX 2060 de 6 GB, 32 passos custou ~**3,5–4,5× mais tempo de TTS** que 16 passos. Com tradução (~7,6–9,3 s/trecho sob pressão de VRAM de ~5,55 GB) e SR final ligado (`use_sr=true`, medido a ~**4,6× RT** no master completo), o throughput ponta a ponta ficou em torno de **~0,65× RT de áudio por tempo de parede** para um livro estimado em ~9,8 h de áudio (ETA de ~12,5 h).
-- **ETA ao vivo (frontend, sem reiniciar backend):** novo cartão verde **ETA (restante)** no HUD (`#m-eta`), atualizado a cada 1 s a partir da média móvel dos últimos 12 trechos concluídos (`gen_s` de TTS + tradução por trecho + overhead) e somando a estimativa do master/SR final (`total_audio_s_est / 4.6`). O tempo decorrido (`#live-timer`) mostra também **`Fim previsto HH:MM`** e passar o mouse sobre o ETA mostra o tooltip com o horário previsto.
+- **16 passos:** ~**5,0–6,5× RT** de TTS puro (1,05 s TTS para 5,2 s de áudio; 1,63 s TTS para ~10,6 s de áudio).
+- **32 passos:** ~**2,7–3,7× RT** de TTS puro (1,91 s TTS para 5,2 s de áudio; 2,98 s TTS para ~11,1 s de áudio) — custo de tempo **1,82–1,83×** o de 16 passos (o esperado de dobrar os passos de difusão quando não há paginação de VRAM).
+- **Por que 32 passos parecia cair a ~0,85–1,1× RT antes:** (1) o job original intercalava tradução NMT + TTS na mesma placa chegando a **5,55–5,89 GB de VRAM** e paginando no Windows; (2) com `prosody` em `off` não fatiava frases, enviando blocos de 58–78 palavras de uma vez; (3) uma medição A/B feita logo após fim de job com `keep_warm=false` incluiu o **tempo de reload dos pesos** na primeira chamada de 32 passos.
+- **Pipeline em 2 fases (atual):** tradução Riva NMT sozinha na VRAM mediu **~0,50–0,58 s/trecho** (8 segmentos de ~30–40 palavras em 3,97 s; API `/v1/translations` aceita lista, mas o `nemo-speech` processa em slot interno sequencial — medido `0,50 s/trecho` tanto sequencial quanto por lista ou 4–8 threads paralelas). NMT é totalmente descarregado antes da Fase 2 (`nemo-speech` = 0 processos, VRAM na Fase 2 caiu de 5,55 GB para **~2,45 GB**).
+- **ETA ao vivo (frontend):** cartão verde **ETA (restante)** (`#m-eta`) + **`Fim previsto HH:MM`** no contador de tempo, atualizados a cada 1 s considerando a fase atual (tradução vs síntese) e o SR final (~4,6× RT quando `use_sr` está ligado).
 
 ### Pronúncia, tonicidade e ritmo (achados medidos)
 
