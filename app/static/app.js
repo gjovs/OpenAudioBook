@@ -652,6 +652,7 @@
     const jobChanged = state.renderedJobId !== job.id;
     state.job = job;
     if (resetAudio || jobChanged) {
+      state.renderedJobId = job.id;
       state.listPaused = false;
       if ($("pause-list-btn")) $("pause-list-btn").textContent = "⏸ Pausar lista";
       state.followJob = job.status === "running" || job.status === "queued";
