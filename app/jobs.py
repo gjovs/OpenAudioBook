@@ -1,16 +1,21 @@
 import json
+import os
 import queue
 import subprocess
 import threading
 import time
 import uuid
+import wave
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import config
 from .engines import MagpieRuntime, merge_wavs, translate_lines_via_cli
 from .documents import SUPPORTED_EXTS, extract_segments
+from .fluid_runtime import fluid_runtime, resample_wav_file, transcribe_and_trim_reference
 from .language import needs_translation
+from .prosody import assemble_between_segments, assemble_phrases, split_into_phrases
+from .voice_profiles import get_profile as get_voice_profile
 
 runtime = MagpieRuntime()
 
@@ -56,6 +61,7 @@ def public_job(job: dict, include_texts: bool = True) -> dict:
             "audio_s": s.get("audio_s"),
             "gen_s": s.get("gen_s"),
             "t3_tok_s": s.get("t3_tok_s"),
+            "breaths": s.get("breaths", 0),
             "rtfx": s.get("rtfx"),
         }
         if include_texts:
@@ -73,7 +79,13 @@ def public_job(job: dict, include_texts: bool = True) -> dict:
         "stage": job.get("stage", ""),
         "stage_label": job.get("stage_label", ""),
         "engine": job["engine"],
+        "sample_rate": job.get("sample_rate"),
+        "profile_id": job.get("profile_id"),
+        "prosody_mode": job.get("prosody_mode"),
+        "use_sr": job.get("use_sr"),
         "format": job.get("format", "pdf"),
+        "profile_name": job.get("profile_name"),
+        "ref_transcript_used": job.get("ref_transcript_used", ""),
         "voice": job["voice"],
         "lang_mode": job["lang_mode"],
         "precision": job.get("precision", "fp16"),
@@ -94,6 +106,9 @@ def public_job(job: dict, include_texts: bool = True) -> dict:
             "effective_rtfx": round(total_audio_s / job["synth_wall_s"], 2) if job.get("synth_wall_s") and total_audio_s else None,
             "avg_t3_tok_s": job.get("avg_t3_tok_s"),
             "translation_s": round(job.get("translation_s", 0.0), 2),
+            "sr_s": job.get("sr_s"),
+            "sr_applied": job.get("sr_applied"),
+            "breaths_added": job.get("breaths_added", 0),
             "load_s": job.get("load_s"),
         },
         "audio_url": job.get("audio_url") if job["status"] in ("completed", "partial") else None,
@@ -143,6 +158,12 @@ def create_job(
     precision: str,
     ref_audio_bytes: bytes | None = None,
     ref_audio_ext: str = ".wav",
+    sample_rate: int = 44100,
+    num_steps: int = 16,
+    use_sr: bool = True,
+    instruct: str = "",
+    profile_id: str = "sofia_natural",
+    prosody_mode: str = "subtle",
 ) -> dict:
     ext = Path(filename).suffix.lower()
     if ext not in SUPPORTED_EXTS:
@@ -171,6 +192,7 @@ def create_job(
             "unit_label": c.get("unit_label", doc_meta["unit_label"]),
             "chapter": c.get("chapter"),
             "is_heading": c.get("is_heading", False),
+            "para_break_before": c.get("para_break_before", True),
             "orig_text": c["text"],
             "text_ptbr": "" if nt else c["text"],
             "needs_translation": nt,
@@ -194,6 +216,13 @@ def create_job(
         "exaggeration": exaggeration,
         "cfg_weight": cfg_weight,
         "ref_wav": ref_wav,
+        "sample_rate": sample_rate,
+        "num_steps": num_steps,
+        "use_sr": use_sr,
+        "instruct": instruct,
+        "profile_id": profile_id,
+        "prosody_mode": prosody_mode,
+        "breaths_added": 0,
         "pages": {
             "from": doc_meta["from"],
             "to": doc_meta["to"],
@@ -412,12 +441,192 @@ def _synthesize_with_chatterbox(job: dict) -> None:
     _finalize_job(job, jdir, partial=any(s["status"] != "done" for s in job["segments"]))
 
 
+def _synthesize_with_omnivoice(job: dict) -> None:
+    import soundfile as sf
+
+    jdir = _job_dir(job["id"])
+    target_sr = int(job.get("sample_rate") or 44100)
+    prosody_mode = job.get("prosody_mode", "subtle")
+    if prosody_mode not in ("off", "subtle", "moderado"):
+        prosody_mode = "subtle"
+    job["prosody_mode"] = prosody_mode
+    steps = int(job.get("num_steps") or 16)
+
+    _set_stage(job, "freeing_vram", "Liberando servidor Magpie/NMT para manter a VRAM livre...")
+    runtime.stop()
+    _set_stage(job, "starting_engine", "Iniciando servidor persistente audio.cpp (lazy load, VRAM liberada em repouso)...")
+    fluid_runtime.ensure_running()
+
+    kind = "clone"
+    preset_name = None
+    ref_wav = None
+    ref_text = ""
+    instruct = job.get("instruct") or ""
+
+    if job.get("ref_wav") and not job.get("profile_id"):
+        _set_stage(job, "transcribing_ref", "Transcrevendo referência com NVIDIA Parakeet ASR...")
+        cut_wav, exact_txt = transcribe_and_trim_reference(Path(job["ref_wav"]), jdir / "ref_work")
+        ref_wav, ref_text = str(cut_wav), exact_txt
+    else:
+        profile = get_voice_profile(job.get("profile_id")) or get_voice_profile("sofia_natural")
+        kind = profile["kind"]
+        job["profile_name"] = profile["name"]
+        if kind == "clone":
+            ref_wav = profile["ref_wav"]
+            ref_text = profile.get("ref_text", "")
+            preset_name = profile["id"] if profile.get("builtin") else None
+        elif kind == "design":
+            instruct = instruct or profile.get("instruct", "")
+        # kind == "auto": no reference and no instruct
+
+    job["profile_kind"] = kind
+    job["ref_transcript_used"] = ref_text if kind == "clone" else ""
+    _save_manifest(job)
+
+    to_translate = [s for s in job["segments"] if s["needs_translation"]]
+    for s in job["segments"]:
+        if not s["needs_translation"]:
+            s["text_ptbr"] = s["orig_text"]
+            s["status"] = "translated"
+
+    if to_translate:
+        _set_stage(job, "translating", f"Traduzindo {len(to_translate)} trecho(s) em lote EN -> pt-BR (Riva 4B, libera VRAM ao terminar)...")
+        lines, tr_s = translate_lines_via_cli([s["orig_text"] for s in to_translate])
+        job["translation_s"] = tr_s
+        for s, txt in zip(to_translate, lines):
+            s["text_ptbr"] = txt
+            s["status"] = "translated"
+        _save_manifest(job)
+
+    for s in job["segments"]:
+        if s["status"] != "done":
+            s["status"] = "queued_synth"
+    _save_manifest(job)
+
+    native_dir = jdir / "native24"
+    native_dir.mkdir(parents=True, exist_ok=True)
+    synth_wall_sum = 0.0
+    kind_label = {"clone": "clone BR nativo", "design": "voice design", "auto": "auto voice"}[kind]
+
+    for seg in job["segments"]:
+        if job.get("cancel_requested"):
+            _mark_cancelled(job)
+            return
+        seg["status"] = "synthesizing"
+        _set_stage(job, "synthesizing", f"Sintetizando trecho {seg['index'] + 1} · {kind_label} ({steps} passos)...")
+        _save_manifest(job)
+
+        text = seg["text_ptbr"]
+        native_wav = native_dir / f"seg_{seg['index']:04d}.wav"
+        native_sr = 24000
+        seg_breaths = 0
+
+        phrases = [] if seg.get("is_heading") or prosody_mode == "off" else split_into_phrases(text, max_words=48)
+        if len(phrases) <= 1:
+            gen_s, _dur_tts, native_sr = fluid_runtime.synthesize_omnivoice(
+                text, native_wav,
+                kind=kind, preset_name=preset_name if kind == "clone" else None,
+                ref_wav=ref_wav, ref_text=ref_text, steps=steps,
+                seed=42 + seg["index"], instruct=instruct if kind == "design" else None,
+            )
+            audio_s = _dur_tts
+        else:
+            ph_wavs = []
+            gen_s = 0.0
+            for p_idx, ph_text in enumerate(phrases):
+                ph_path = native_dir / f"seg_{seg['index']:04d}_ph{p_idx:02d}.wav"
+                w_s, _, ph_sr = fluid_runtime.synthesize_omnivoice(
+                    ph_text, ph_path,
+                    kind=kind, preset_name=preset_name if kind == "clone" else None,
+                    ref_wav=ref_wav, ref_text=ref_text, steps=steps,
+                    seed=100 + seg["index"] * 31 + p_idx,
+                    instruct=instruct if kind == "design" else None,
+                )
+                native_sr = ph_sr
+                gen_s += w_s
+                arr, _ = sf.read(str(ph_path), dtype="float32")
+                ph_wavs.append(arr)
+            assembled, seg_breaths = assemble_phrases(ph_wavs, phrases, native_sr, prosody_mode, seed=500 + seg["index"])
+            sf.write(str(native_wav), assembled, native_sr, subtype="PCM_16")
+            audio_s = len(assembled) / float(native_sr)
+
+        seg_wav = jdir / "segments" / f"seg_{seg['index']:04d}.wav"
+        resample_wav_file(native_wav, target_sr, seg_wav)
+
+        synth_wall_sum += gen_s
+        job["breaths_added"] = job.get("breaths_added", 0) + seg_breaths
+        seg["status"] = "done"
+        seg["gen_s"] = round(gen_s, 3)
+        seg["audio_s"] = round(audio_s, 3)
+        seg["rtfx"] = round(audio_s / max(gen_s, 1e-6), 2)
+        seg["breaths"] = seg_breaths
+        seg["native_sr"] = native_sr
+        seg["sample_rate"] = target_sr
+        seg["audio_url"] = f"/api/jobs/{job['id']}/segments/{seg['index']}.wav"
+        job["synth_wall_s"] = round(synth_wall_sum, 3)
+        job["stage_label"] = f"Sintetizando ({seg['rtfx']:.2f}x tempo real · {target_sr} Hz)"
+        _save_manifest(job)
+
+    done_segs = [s for s in job["segments"] if s["status"] == "done"]
+    native_wavs = [native_dir / f"seg_{s['index']:04d}.wav" for s in done_segs]
+    master_native = jdir / "master_native24.wav"
+
+    if done_segs:
+        arrs = [sf.read(str(p), dtype="float32")[0] for p in native_wavs]
+        b_kinds = []
+        for i in range(len(done_segs) - 1):
+            if done_segs[i].get("is_heading"):
+                b_kinds.append("heading")
+            elif done_segs[i + 1].get("para_break_before", True):
+                b_kinds.append("paragraph")
+            else:
+                b_kinds.append("sentence")
+        master_arr, master_breaths = assemble_between_segments(arrs, b_kinds, int(done_segs[0].get("native_sr") or 24000), prosody_mode, seed=77)
+        sf.write(str(master_native), master_arr, int(done_segs[0].get("native_sr") or 24000), subtype="PCM_16")
+        job["breaths_added"] = job.get("breaths_added", 0) + master_breaths
+    _save_manifest(job)
+
+    master_final = jdir / "master_target_sr.wav"
+    if job.get("use_sr", True) and len(done_segs) > 0:
+        _set_stage(job, "super_resolving", "Super-resolução neural MossFormer2 SR (restaurando frequências acima de 12 kHz)...")
+        fluid_runtime.unload_models(["omnivoice"])
+        sr48 = jdir / "master_sr48.wav"
+        job["sr_s"] = round(fluid_runtime.super_resolve_48k(master_native, sr48), 2)
+        job["sr_applied"] = True
+        resample_wav_file(sr48, target_sr, master_final)
+    else:
+        resample_wav_file(master_native, target_sr, master_final)
+
+    with wave.open(str(master_final), "rb") as w:
+        job["final_sample_rate"] = w.getframerate()
+    (jdir / "audiobook.wav").unlink(missing_ok=True)
+    master_final.replace(jdir / "audiobook.wav")
+    job["audio_url"] = f"/api/jobs/{job['id']}/download"
+    job["status"] = "partial" if job.get("cancel_requested") else "completed"
+    job["stage"] = "done"
+    extra = f" · {job['breaths_added']} respiros sutis" if job["prosody_mode"] != "off" else ""
+    job["stage_label"] = f"Audiobook concluído em {job['final_sample_rate']} Hz ({'SR neural' if job.get('sr_applied') else 'resample sinc'}){extra}"
+    job["finished_at"] = _now()
+    job["finished_ts"] = time.time()
+    _save_manifest(job)
+
+
 def _finalize_job(job: dict, jdir: Path, partial: bool = False) -> None:
     done_segs = [s for s in job["segments"] if s["status"] == "done"]
     done_wavs = [jdir / "segments" / f"seg_{s['index']:04d}.wav" for s in done_segs]
     if done_wavs:
         pauses = [0.65 if s.get("is_heading") else 0.18 for s in done_segs[:-1]]
-        merge_wavs(done_wavs, jdir / "audiobook.wav", pauses_s=pauses)
+        merged = jdir / "audiobook_raw_sr.wav"
+        merge_wavs(done_wavs, merged, pauses_s=pauses)
+        target_sr = int(job.get("sample_rate") or 44100)
+        with wave.open(str(merged), "rb") as w:
+            native_sr = w.getframerate()
+        if native_sr != target_sr:
+            resample_wav_file(merged, target_sr, jdir / "audiobook.wav")
+            merged.unlink(missing_ok=True)
+        else:
+            merged.replace(jdir / "audiobook.wav")
+        job["final_sample_rate"] = target_sr
         job["audio_url"] = f"/api/jobs/{job['id']}/download"
     job["status"] = "partial" if (partial or job.get("cancel_requested")) else "completed"
     job["stage"] = "done"
@@ -451,15 +660,78 @@ def _run_job(job_id: str) -> None:
     job["started_at"] = _now()
     job["status"] = "running"
     _save_manifest(job)
-    if job["engine"] == "chatterbox":
-        _synthesize_with_chatterbox(job)
-    else:
-        _synthesize_with_magpie(job)
+    try:
+        if job["engine"] == "chatterbox":
+            _synthesize_with_chatterbox(job)
+        elif job["engine"] == "omnivoice":
+            _synthesize_with_omnivoice(job)
+        else:
+            _synthesize_with_magpie(job)
+    finally:
+        # By default never leave models hogging VRAM after a job finishes.
+        if os.environ.get("OPENAUDIOBOOK_KEEP_WARM") != "1":
+            try:
+                if job["engine"] == "magpie":
+                    runtime.stop()
+                else:
+                    fluid_runtime.unload_models(None)
+            except Exception:
+                pass
 
 
 def os_python() -> str:
     import sys
     return sys.executable
+
+
+IDLE_UNLOAD_S = int(os.environ.get("OPENAUDIOBOOK_IDLE_UNLOAD_S", "120"))
+
+
+def is_magpie_busy() -> bool:
+    with _lock:
+        return any(
+            j.get("status") == "running" and j.get("engine") == "magpie"
+            for j in _jobs.values()
+        )
+
+
+def is_any_job_running() -> bool:
+    with _lock:
+        return any(j.get("status") == "running" for j in _jobs.values())
+
+
+def free_vram_now() -> None:
+    if is_any_job_running():
+        raise RuntimeError("Existe um job em execução agora. Cancele-o ou aguarde terminar antes de liberar VRAM.")
+    runtime.stop()
+    fluid_runtime.stop()
+
+
+def start_idle_watchdog() -> None:
+    import threading as _t
+
+    def _loop():
+        while True:
+            time.sleep(15)
+            try:
+                if IDLE_UNLOAD_S <= 0:
+                    continue
+                proc = runtime.proc
+                server_alive = (proc is not None and proc.poll() is None) or runtime._server_port_alive()
+                if not server_alive or is_magpie_busy():
+                    continue
+                idle_for = time.time() - runtime.last_activity
+                if idle_for >= IDLE_UNLOAD_S:
+                    runtime.stop()
+                    msg = f"[OpenAudioBook] Magpie/NMT descarregado apos {int(idle_for)}s ocioso (VRAM liberada)."
+                    print(msg, flush=True)
+                    with open(config.DATA_DIR / "idle_unload.log", "a", encoding="utf-8") as f:
+                        f.write(f"{_now()} {msg}\n")
+            except Exception:
+                pass
+
+    t = _t.Thread(target=_loop, name="idle-vram-watchdog", daemon=True)
+    t.start()
 
 
 def warm_magpie_in_background() -> None:

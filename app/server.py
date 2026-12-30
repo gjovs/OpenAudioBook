@@ -10,6 +10,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import config, jobs
+from .voice_profiles import (
+    create_custom_clone_profile,
+    delete_custom_profile,
+    list_profiles,
+    public_profile,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -20,7 +26,7 @@ _gpu_cache = {"ts": 0.0, "data": None}
 async def lifespan(app: FastAPI):
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     config.JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    jobs.warm_magpie_in_background()
+    jobs.start_idle_watchdog()
     yield
 
 
@@ -74,6 +80,15 @@ def system_info():
     }
 
 
+@app.post("/api/system/free-vram")
+def free_vram_endpoint():
+    try:
+        jobs.free_vram_now()
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    return {"ok": True, "magpie_server_ready": False}
+
+
 @app.get("/api/sample")
 def sample_pdf():
     sample = config.PROJECT_ROOT / "samples" / "sample_book_en.pdf"
@@ -85,7 +100,7 @@ def sample_pdf():
 @app.post("/api/jobs")
 async def create_job_endpoint(
     file: UploadFile = File(...),
-    engine: str = Form("magpie"),
+    engine: str = Form("omnivoice"),
     voice: str = Form("sofia"),
     lang_mode: str = Form("auto"),
     start_page: int | None = Form(None),
@@ -93,10 +108,22 @@ async def create_job_endpoint(
     exaggeration: float = Form(0.5),
     cfg_weight: float = Form(0.5),
     precision: str = Form("fp16"),
+    sample_rate: int = Form(44100),
+    num_steps: int = Form(16),
+    use_sr: bool = Form(True),
+    instruct: str = Form(""),
+    profile_id: str = Form("sofia_natural"),
+    prosody_mode: str = Form("subtle"),
     ref_audio: UploadFile | None = File(None),
 ):
-    if engine not in ("magpie", "chatterbox"):
-        raise HTTPException(status_code=400, detail="engine deve ser 'magpie' ou 'chatterbox'.")
+    if engine not in ("magpie", "chatterbox", "omnivoice"):
+        raise HTTPException(status_code=400, detail="engine deve ser 'omnivoice', 'magpie' ou 'chatterbox'.")
+    if not (44100 <= sample_rate <= 96000):
+        raise HTTPException(status_code=400, detail="sample_rate deve ser entre 44100 e 96000 Hz (mínimo 44,1 kHz).")
+    if num_steps not in (16, 32):
+        raise HTTPException(status_code=400, detail="num_steps deve ser 16 (rápido) ou 32 (qualidade extra).")
+    if prosody_mode not in ("off", "subtle", "moderado"):
+        raise HTTPException(status_code=400, detail="prosody_mode deve ser off, subtle ou moderado.")
     if lang_mode not in ("auto", "en", "pt"):
         raise HTTPException(status_code=400, detail="lang_mode inválido.")
     if precision not in ("fp16", "fp32"):
@@ -133,11 +160,48 @@ async def create_job_endpoint(
             precision=precision,
             ref_audio_bytes=ref_bytes,
             ref_audio_ext=ref_ext,
+            sample_rate=sample_rate,
+            num_steps=num_steps,
+            use_sr=use_sr,
+            instruct=instruct,
+            profile_id=profile_id,
+            prosody_mode=prosody_mode,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Erro ao processar PDF: {e}") from e
 
     return JSONResponse(jobs.public_job(job), status_code=202)
+
+
+@app.get("/api/voice-profiles")
+def list_voice_profiles_endpoint():
+    return {"profiles": [public_profile(p) for p in list_profiles()]}
+
+
+@app.post("/api/voice-profiles")
+async def create_voice_profile_endpoint(
+    name: str = Form(...),
+    audio: UploadFile = File(...),
+):
+    if jobs.is_any_job_running():
+        raise HTTPException(status_code=409, detail="Há um job usando a GPU agora. Aguarde terminar ou cancele antes de criar perfis.")
+    data = await audio.read()
+    ext = Path(audio.filename or "ref.wav").suffix.lower() or ".wav"
+    try:
+        prof = create_custom_clone_profile(name, data, ext)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Falha ao criar perfil: {e}") from e
+    return JSONResponse(public_profile(prof), status_code=201)
+
+
+@app.delete("/api/voice-profiles/{profile_id}")
+def delete_voice_profile_endpoint(profile_id: str):
+    if jobs.is_any_job_running():
+        raise HTTPException(status_code=409, detail="Aguarde o job em execução terminar antes de remover perfis.")
+    ok = delete_custom_profile(profile_id)
+    if not ok:
+        raise HTTPException(status_code=400, detail="Perfil não encontrado ou é um perfil padrão do sistema (não removível).")
+    return {"ok": True}
 
 
 @app.get("/api/jobs")

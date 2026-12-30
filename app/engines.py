@@ -64,6 +64,7 @@ class MagpieRuntime:
         self.log_path = config.DATA_DIR / "nemo_serve.log"
         self.pid_file = config.DATA_DIR / "nemo_serve.pid"
         self.adopted_pid: int | None = None
+        self.last_activity = time.time()
 
     def _models_ok(self) -> bool:
         try:
@@ -131,6 +132,7 @@ class MagpieRuntime:
                     f"nemo-speech serve encerrou com código {self.proc.returncode}. Veja log em {self.log_path}"
                 )
             if self.ready():
+                self.last_activity = time.time()
                 return
             time.sleep(1.0)
         raise TimeoutError(f"Servidor NMT+TTS não ficou pronto em {timeout_s}s. Veja {self.log_path}")
@@ -201,6 +203,7 @@ class MagpieRuntime:
         items = r.json().get("translations", [])
         if not items or not items[0].get("text"):
             raise RuntimeError(f"Tradução vazia do servidor: {r.text[:300]}")
+        self.last_activity = time.time()
         return items[0]["text"].strip()
 
     def synthesize_magpie(self, text_ptbr: str, out_wav: Path, voice: str = "sofia", timeout_s: float = 180.0) -> tuple[float, float]:
@@ -221,6 +224,7 @@ class MagpieRuntime:
             raise RuntimeError(f"Falha TTS Magpie ({r.status_code}): {r.text[:400]}")
         out_wav.parent.mkdir(parents=True, exist_ok=True)
         out_wav.write_bytes(r.content)
+        self.last_activity = time.time()
         return elapsed, wav_duration(out_wav)
 
 
