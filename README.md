@@ -355,6 +355,22 @@ Testes controlados na mesma GPU (12–16 frases reais do livro, 32 passos, `spee
 - **SR MossFormer2 com janela interna de 16 s:** `options.audio_chunk_duration_sec = 16` (em vez do default de 4 s para arquivos >20 s) subiu o SR quente medido em 88,4 s de áudio de **5,35× RT → 6,01× RT (+~12%)**. Combinado com o SR externo em blocos de 4 min com crossfade e fallback para `soxr`, fica mais rápido e resistente a timeout. O ETA do frontend usa `5,8× RT` para a fase de SR e `3,7× RT` (32 passos) / `5,8× RT` (16 passos) como pré-estimativa antes dos primeiros áudios.
 - **Link direto para job (`/?job=<job_id>`):** abre o frontend já seguindo o job informado (prioridade sobre o `sessionStorage`).
 
+### Retomada por checkpoint e A/B PyTorch vs C++ nativo
+
+- **Retomada de job (`POST /api/jobs/{job_id}/resume` e botão "▶ Continuar de onde parou" na UI):** preserva **exatamente o mesmo perfil/config do job original** (`profile_id`, `num_steps`, `speech_speed`, `sample_rate`, `use_sr`, `prosody_mode`, seed/cfg inalterados — o job é recarregado do próprio manifest). Pula segmentos com status `done` **e** arquivos WAV presentes em disco (`segments/` e `native24/`), mantém textos `text_ptbr` já traduzidos e **ignora a Fase 1 inteira** quando todos os segmentos já possuem texto traduzido (NMT nem é carregado). Mantém `synth_wall_s` acumulado para não inflar o RTFx global. Bloqueia retomada duplicada do mesmo job via conjunto `_active_job_ids` de threads vivas. Verificado em produção no job real `20261230_045025_418b27` (retomou de 129 prontos direto para síntese sem re-traduzir) e por testes unitários (`tests/test_resume.py`).
+- **A/B PyTorch 2.8 (`transformers` 5.x) vs C++ `audio.cpp` na RTX 2060 (sm_75), 32 passos, `speed=1,18`, mesmo `Clara Livros` (16 frases reais do livro):**
+  - Premissas do ambiente respeitadas: Turing tem Tensor Cores **FP16**, sem BF16 nativo nem Tensor Cores FP8. Sem MSVC `cl.exe`, sem `nvcc` e sem `triton` no ambiente principal (Logo `torch.compile`/Inductor e `cpp_extension` não são viáveis sem toolchain). No `transformers` 5.27 precisei passar **`use_kernels=False`** para não importar `liger-kernels`/`triton`. Testei **CUDA Graph manual do PyTorch** (`torch.cuda.CUDAGraph` em side-stream com warmups, mesma técnica validada em `t3_fast.py`, que funciona sem compilador C++) capturando o `forward` completo do Qwen3 por bucket de comprimento (`pt_omni_runner.py`), com decode/post-process originais.
+  - Resultados medidos em GPU exclusiva:
+
+  | Backend / forma | Throughput (16 frases, áudio ~123 s) | Pico de VRAM |
+  |---|---|---|
+  | C++ `audio.cpp` Q8_0 + sessão `f16` (produção) | **~3,72–3,82× RT** | ~2,6 GB |
+  | PyTorch 2.8 FP16 eager (`B=1`) | 2,38–2,46× RT | ~4,78 GB |
+  | PyTorch 2.8 FP16 + CUDA Graph manual (`B=1`, buckets quentes) | 2,41–2,52× RT | ~4,0–4,9 GB |
+  | PyTorch 2.8 FP16 + CUDA Graph (`B=2` / `B=4`) | 2,43× / 2,29× RT (buckets quentes) | ~4,45 / ~5,68 GB |
+
+  Conclusão A/B: **o C++ nativo vence o PyTorch eager e o CUDA Graph manual por ~50% em throughput e usa metade da VRAM**, mantendo o modelo TTS em C++ (o que justificou "testar PyTorch mas só trocar se C++ for blazing-fast": C++ já era mais rápido). Também testamos `max_words` 32/48/64 no C++ (todos ~3,71–3,73× RT) e inspecionamos `generator.cpp` (`rows = 2 * batch_capacity` — CFG incondicional fixa no grafo, então alterar `guidance_scale` não reduz custo de passada).
+
 ### Throughput 16 vs 32 passos e ETA na tela (RTX 2060 6 GB)
 
 Medições **limpas, com GPU exclusiva e modelo já quente** (A/B intercalado de 3 repetições por ponto, frases de 16 e 30 palavras, mesma referência `Clara Livros`):
