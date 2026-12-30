@@ -89,6 +89,8 @@ def main():
             torch.cuda.synchronize()
             gen_s = time.perf_counter() - t0
             arr = wav.squeeze(0).detach().float().cpu().numpy()
+            from app.mastering import master_waveform
+            arr = master_waveform(arr, model.sr)
             sf.write(str(out_wav), arr, model.sr)
             audio_s = len(arr) / model.sr
             total_wall_s += gen_s
