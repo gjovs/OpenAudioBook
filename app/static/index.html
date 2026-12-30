@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenAudioBook · Neural PDF/EPUB to pt-BR Voice</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <canvas id="neural-canvas" aria-hidden="true"></canvas>
+  <div class="cyber-grid" aria-hidden="true"></div>
+  <div class="scanlines" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <header class="hud-header glass">
+      <div class="brand">
+        <div class="core-orb" aria-hidden="true">
+          <span class="ring r1"></span>
+          <span class="ring r2"></span>
+          <span class="core"></span>
+        </div>
+        <div>
+          <div class="brand-tag">LOCAL NVIDIA GPU · ZERO CLOUD · AUDIOBOOK ENGINE</div>
+          <h1 class="brand-title">OPEN<span>AUDIO</span>BOOK</h1>
+          <p class="brand-sub">PDF → Markdown inteligente · EPUB nativo · Tradução Riva 4B → Narração feminina pt-BR</p>
+        </div>
+      </div>
+
+      <div class="gpu-hud">
+        <div class="gpu-top">
+          <span class="status-dot" id="gpu-dot"></span>
+          <strong id="gpu-name">Detectando GPU...</strong>
+          <span class="gpu-temp" id="gpu-temp">--°C</span>
+        </div>
+        <div class="vram-bar"><div class="vram-fill" id="vram-fill"></div></div>
+        <div class="gpu-meta">
+          <span id="vram-text">VRAM --/-- MiB</span>
+          <span id="gpu-util">GPU --%</span>
+          <span class="engine-pill" id="engine-pill">INICIANDO</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="main-grid">
+      <section class="panel glass">
+        <div class="panel-head">
+          <span class="panel-index">01</span>
+          <h2>Entrada Neural</h2>
+        </div>
+
+        <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Selecionar livro">
+          <div class="dz-beam"></div>
+          <div class="dz-icon">
+            <svg viewBox="0 0 64 64" width="56" height="56" fill="none">
+              <path d="M14 8h24l12 12v36H14z" stroke="url(#g1)" stroke-width="2.5" fill="rgba(0,245,255,0.06)"/>
+              <path d="M38 8v12h12" stroke="#00f5ff" stroke-width="2.5"/>
+              <path d="M22 30h20M22 37h20M22 44h13" stroke="#b347ff" stroke-width="2.5" stroke-linecap="round"/>
+              <defs><linearGradient id="g1" x1="14" y1="8" x2="50" y2="56"><stop stop-color="#00f5ff"/><stop offset="1" stop-color="#b347ff"/></linearGradient></defs>
+            </svg>
+          </div>
+          <h3>Solte seu livro na matriz</h3>
+          <p>PDF convertido para Markdown limpo · ou EPUB com capítulos nativos</p>
+          <div class="format-badges">
+            <span class="badge">PDF → MD</span>
+            <span class="badge">EPUB</span>
+            <span class="badge">MD</span>
+            <span class="badge">TXT</span>
+          </div>
+          <div class="dz-actions">
+            <button class="btn btn-ghost" id="pick-file-btn" type="button">Selecionar arquivo</button>
+            <button class="btn btn-link" id="use-sample-btn" type="button">Testar PDF de exemplo</button>
+          </div>
+          <input type="file" id="file-input" accept=".pdf,.epub,.md,.markdown,.txt" hidden />
+        </div>
+
+        <div class="selected-file" id="selected-file" hidden>
+          <div class="sf-info">
+            <span class="sf-name" id="sf-name"></span>
+            <span class="sf-size" id="sf-size"></span>
+          </div>
+          <button class="btn btn-mini" id="clear-file-btn" type="button">Trocar</button>
+        </div>
+
+        <div class="page-range-box" id="page-range-box" hidden>
+          <label>Da <span id="range-unit-from">página</span> <input type="number" id="start-page" min="1" placeholder="1" /></label>
+          <label>Até a <span id="range-unit-to">página</span> <input type="number" id="end-page" min="1" placeholder="fim" /></label>
+          <span class="hint" id="range-hint">Opcional — deixe vazio para o livro inteiro</span>
+        </div>
+
+        <div class="control-group">
+          <div class="group-label">Motor de síntese</div>
+          <div class="engine-cards">
+            <button type="button" class="engine-card active" data-engine="magpie">
+              <div class="ec-title">MAGPIE TURBO</div>
+              <div class="ec-desc">Runtime C++ NVIDIA · ~6× tempo real</div>
+              <div class="ec-tag">Ideal para livros completos</div>
+            </button>
+            <button type="button" class="engine-card" data-engine="chatterbox">
+              <div class="ec-title">CHATTERBOX EXPRESS</div>
+              <div class="ec-desc">Fine-tune dedicado pt-BR · CUDA Graph</div>
+              <div class="ec-tag">~79 tok/s T3 · mais expressivo</div>
+            </button>
+          </div>
+        </div>
+
+        <div class="control-group" id="magpie-voice-box">
+          <div class="group-label">Voz feminina</div>
+          <div class="pill-row" id="voice-pills">
+            <button type="button" class="pill active" data-voice="sofia">Sofia <small>feminina</small></button>
+            <button type="button" class="pill" data-voice="aria">Aria <small>feminina</small></button>
+          </div>
+        </div>
+
+        <div class="control-group cb-options" id="cb-options" hidden>
+          <div class="group-label">Chatterbox · expressividade & referência</div>
+          <div class="field-row">
+            <label class="field">
+              <span>Precisão T3 (CUDA Graph)</span>
+              <select id="cb-precision">
+                <option value="fp16" selected>fp16 · ~79 tok/s (KL ~1e-5)</option>
+                <option value="fp32">fp32 · ~39 tok/s (100% exato)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Expressão: <b id="exag-val">0.55</b></span>
+              <input type="range" id="cb-exag" min="0.25" max="1.2" step="0.05" value="0.55" />
+            </label>
+          </div>
+          <div class="ref-box">
+            <label for="ref-audio-input">Áudio de voz feminina de referência (opcional)</label>
+            <input type="file" id="ref-audio-input" accept="audio/*,.wav,.mp3,.flac" />
+            <small>Padrão: voz feminina brasileira oficial <code>pt_br_f2.wav</code></small>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="group-label">Idioma do livro</div>
+          <div class="lang-modes" id="lang-modes">
+            <label class="lang-opt active"><input type="radio" name="lang" value="auto" checked /><span>Automático</span><small>traduz só o que for EN</small></label>
+            <label class="lang-opt"><input type="radio" name="lang" value="en" /><span>EN → PT-BR</span><small>forçar tradução</small></label>
+            <label class="lang-opt"><input type="radio" name="lang" value="pt" /><span>Já é PT-BR</span><small>sem tradução</small></label>
+          </div>
+        </div>
+
+        <div class="cta-row">
+          <button type="button" class="btn btn-primary" id="start-btn" disabled>
+            <span class="btn-label">INICIAR SÍNTESE NEURAL</span>
+          </button>
+          <button type="button" class="btn btn-danger" id="cancel-btn" hidden>Cancelar</button>
+        </div>
+        <p class="form-error" id="form-error" role="alert"></p>
+      </section>
+
+      <section class="panel glass">
+        <div class="panel-head">
+          <span class="panel-index">02</span>
+          <h2>Núcleo de Síntese</h2>
+          <select id="history-select" class="history-select" title="Trabalhos anteriores">
+            <option value="">Histórico de audiobooks...</option>
+          </select>
+        </div>
+
+        <div class="pipeline-wrap">
+          <svg class="pipeline-svg" viewBox="0 0 760 150" preserveAspectRatio="xMidYMid meet">
+            <defs>
+              <linearGradient id="pipeGrad" x1="0" x2="1">
+                <stop offset="0%" stop-color="#00f5ff" />
+                <stop offset="50%" stop-color="#b347ff" />
+                <stop offset="100%" stop-color="#ff3ea5" />
+              </linearGradient>
+              <filter id="glow">
+                <feGaussianBlur stdDeviation="4" result="blur" />
+                <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+              </filter>
+            </defs>
+            <path class="pipe-track" d="M115 68 H640" />
+            <path class="pipe-flow" id="pipe-flow" d="M115 68 H640" />
+            <g class="pnode" data-node="pdf" transform="translate(95,68)">
+              <circle r="30" class="node-halo" />
+              <circle r="22" class="node-core" />
+              <text y="5" text-anchor="middle">PDF</text>
+              <text y="54" text-anchor="middle" class="node-label">EXTRAÇÃO MD</text>
+            </g>
+            <g class="pnode" data-node="lang" transform="translate(270,68)">
+              <circle r="30" class="node-halo" />
+              <circle r="22" class="node-core" />
+              <text y="5" text-anchor="middle">EN</text>
+              <text y="54" text-anchor="middle" class="node-label">IDIOMA</text>
+            </g>
+            <g class="pnode" data-node="translate" transform="translate(445,68)">
+              <circle r="30" class="node-halo" />
+              <circle r="22" class="node-core" />
+              <text y="5" text-anchor="middle">PT</text>
+              <text y="54" text-anchor="middle" class="node-label">TRADUÇÃO RIVA</text>
+            </g>
+            <g class="pnode" data-node="synthesize" transform="translate(630,68)">
+              <circle r="30" class="node-halo" />
+              <circle r="22" class="node-core" />
+              <text y="5" text-anchor="middle">WAV</text>
+              <text y="54" text-anchor="middle" class="node-label">VOZ NEURAL</text>
+            </g>
+          </svg>
+        </div>
+
+        <div class="status-strip">
+          <div class="status-text" id="stage-label">Pronto para sintetizar — selecione um livro para começar.</div>
+          <div class="pct" id="progress-pct">0%</div>
+        </div>
+        <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+
+        <div class="metrics-grid">
+          <div class="metric-card">
+            <span class="m-label">Trechos prontos</span>
+            <strong class="m-value" id="m-done">0 / 0</strong>
+          </div>
+          <div class="metric-card">
+            <span class="m-label">Áudio gerado</span>
+            <strong class="m-value" id="m-audio">00:00</strong>
+          </div>
+          <div class="metric-card">
+            <span class="m-label">Throughput</span>
+            <strong class="m-value" id="m-rtfx">--</strong>
+          </div>
+          <div class="metric-card">
+            <span class="m-label">T3 tok/s</span>
+            <strong class="m-value" id="m-toks">--</strong>
+          </div>
+        </div>
+
+        <div class="segments-toolbar">
+          <h3>Stream de narração em tempo real</h3>
+          <button class="btn btn-mini" id="play-all-btn" type="button" disabled>▶ Tocar audiobook</button>
+        </div>
+        <div class="segments-list" id="segments-list">
+          <div class="empty-state" id="empty-state">
+            <div class="empty-pulse"></div>
+            <p>Os trechos traduzidos e o áudio aparecem aqui assim que cada segmento termina.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="player-dock glass" id="player-dock">
+      <div class="dock-left">
+        <button class="play-fab" id="master-play-btn" type="button" aria-label="Reproduzir ou pausar">▶</button>
+        <div class="now-playing">
+          <span class="np-title" id="np-title">Nenhum áudio carregado</span>
+          <span class="np-sub" id="np-sub">Selecione um trecho pronto abaixo ou toque o audiobook completo</span>
+        </div>
+      </div>
+      <div class="dock-center">
+        <canvas id="spectrum-canvas" width="260" height="48" aria-hidden="true"></canvas>
+        <div class="seek-row">
+          <span class="time" id="t-current">0:00</span>
+          <input type="range" id="seek-bar" min="0" max="1000" value="0" step="1" />
+          <span class="time" id="t-total">0:00</span>
+        </div>
+      </div>
+      <div class="dock-right">
+        <audio id="audio-el" preload="auto"></audio>
+        <a class="btn btn-download disabled" id="download-btn" href="#" download>⬇ Baixar WAV completo</a>
+      </div>
+    </footer>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
