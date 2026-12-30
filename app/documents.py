@@ -142,25 +142,10 @@ def _chunk_body_text(text: str, target_words: int, max_words: int, max_chars: in
 def blocks_to_segments(blocks: list[dict], page_num: int, unit_label: str, target_words: int, max_words: int, max_chars: int) -> list[dict]:
     segments = []
     current_chapter = None
-    body_buf: list[str] = []
-
-    def flush_body():
-        nonlocal body_buf
-        if body_buf:
-            joined = " ".join(body_buf)
-            for ch in _chunk_body_text(joined, target_words, max_words, max_chars):
-                segments.append({
-                    "page": page_num,
-                    "unit_label": unit_label,
-                    "chapter": current_chapter,
-                    "text": ch,
-                    "is_heading": False,
-                })
-            body_buf = []
+    pending_tiny = ""
 
     for b in blocks:
         if b["kind"] == "heading":
-            flush_body()
             title = b["text"]
             spoken = title[:-1] if title.endswith(".") else title
             current_chapter = spoken[:110]
@@ -170,22 +155,52 @@ def blocks_to_segments(blocks: list[dict], page_num: int, unit_label: str, targe
                 "chapter": current_chapter,
                 "text": title,
                 "is_heading": True,
+                "para_break_before": True,
             })
+            continue
+
+        if CHAPTER_RE.match(b["text"]) and len(b["text"]) < 95:
+            title = clean_heading_text(b["text"])
+            current_chapter = title[:-1]
+            segments.append({
+                "page": page_num,
+                "unit_label": unit_label,
+                "chapter": current_chapter,
+                "text": title,
+                "is_heading": True,
+                "para_break_before": True,
+            })
+            continue
+
+        para_text = (pending_tiny + " " + b["text"]).strip() if pending_tiny else b["text"]
+        pending_tiny = ""
+        if len(para_text.split()) < 10:
+            # Keep very short lines merged with the next paragraph instead of tiny segments.
+            pending_tiny = para_text
+            continue
+        chunks = _chunk_body_text(para_text, target_words, max_words, max_chars)
+        for i, ch in enumerate(chunks):
+            segments.append({
+                "page": page_num,
+                "unit_label": unit_label,
+                "chapter": current_chapter,
+                "text": ch,
+                "is_heading": False,
+                "para_break_before": i == 0,
+            })
+
+    if pending_tiny:
+        if segments and not segments[-1]["is_heading"] and len(pending_tiny.split()) < 10:
+            segments[-1]["text"] += " " + pending_tiny
         else:
-            if CHAPTER_RE.match(b["text"]) and len(b["text"]) < 95:
-                flush_body()
-                title = clean_heading_text(b["text"])
-                current_chapter = title[:-1]
-                segments.append({
-                    "page": page_num,
-                    "unit_label": unit_label,
-                    "chapter": current_chapter,
-                    "text": title,
-                    "is_heading": True,
-                })
-            else:
-                body_buf.append(b["text"])
-    flush_body()
+            segments.append({
+                "page": page_num,
+                "unit_label": unit_label,
+                "chapter": current_chapter,
+                "text": pending_tiny,
+                "is_heading": False,
+                "para_break_before": True,
+            })
     return segments
 
 
