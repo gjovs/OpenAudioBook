@@ -703,13 +703,16 @@
         const trAll = segs.filter((s) => s.needs_translation);
         const trDone = trAll.filter((s) => s.status === "translated" || s.status === "synthesizing" || s.status === "done").length;
         const trRem = Math.max(0, trAll.length - trDone);
-        const avgTr = trDone > 0 ? (j.stats.translation_s || 0) / trDone : 1.5;
-        const steps = j.num_steps === 32 ? 32 : 16;
-        const rtEst = steps === 32 ? 1.4 : 4.8;
-        const genPerSegEst = doneCount >= 3 ? avgGen : Math.max(2.0, avgAudio / rtEst);
-        const synthAllEta = total * (genPerSegEst + 0.4);
+        const avgTr = trDone > 3 ? (j.stats.translation_s || 0) / trDone : 1.2;
+        const rtEst = j.num_steps === 32 ? 3.6 : 5.5; // warm clean measured RTFx on <=32-word phrases
+        const wordsArr = segs.map((s) => ((s.text_ptbr || s.orig_text || "").trim().split(/\s+/).filter(Boolean).length)).filter((n) => n > 0);
+        const avgWords = wordsArr.length ? wordsArr.reduce((a, b) => a + b, 0) / wordsArr.length : 42;
+        const sp = j.speech_speed || 1.0;
+        const estAudioPerSeg = doneCount >= 3 ? avgAudio : Math.max(3.0, avgWords / (2.45 * sp));
+        const genPerSegEst = doneCount >= 3 ? avgGen : Math.max(1.0, estAudioPerSeg / rtEst);
+        const synthAllEta = total * (genPerSegEst + 0.5);
         let srAllEta = 0;
-        if (j.use_sr && j.engine === "omnivoice") srAllEta = (avgAudio * total) / 4.6 + 45;
+        if (j.use_sr && j.engine === "omnivoice") srAllEta = (estAudioPerSeg * total) / 4.6 + 45;
         return trRem * (avgTr + 0.15) + synthAllEta + srAllEta;
     }
 
