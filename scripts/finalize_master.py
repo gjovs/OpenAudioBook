@@ -35,6 +35,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--job-id", required=True)
     ap.add_argument("--no-sr-only", action="store_true")
+    ap.add_argument("--compress-flac", action="store_true", help="Export FLAC lossless masters too")
+    ap.add_argument("--compress-m4a", action="store_true", help="Export AAC M4A masters too")
+    ap.add_argument("--compress-bitrate", default="96k")
     args = ap.parse_args()
 
     jdir = config.JOBS_DIR / args.job_id
@@ -171,6 +174,15 @@ def main() -> int:
     st["sr_applied"] = sr_applied
     m["stats"] = st
     save_m(m)
+
+    if args.compress_flac or args.compress_m4a:
+        from app.compression import compress_master_file
+        fmts = (["flac"] if args.compress_flac else []) + (["m4a"] if args.compress_m4a else [])
+        print(f"[finalize] Comprimindo masters ({fmts})...", flush=True)
+        for wp in [jdir / "audiobook.wav", no_sr_path]:
+            if wp.is_file():
+                res = compress_master_file(wp, fmts, m4a_bitrate=args.compress_bitrate)
+                print(f"[finalize] compress {wp.name}: {res}", flush=True)
 
     if not m.get("keep_warm"):
         fluid_runtime.unload_models(None)

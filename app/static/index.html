@@ -275,6 +275,17 @@
           <input type="checkbox" id="keep-warm" />
           <span>Manter modelos quentes na GPU ao terminar (desmarque para liberar VRAM automaticamente)</span>
         </label>
+        <div class="control-group" style="margin-top:10px;">
+          <div class="cg-title">Compactação para download (opcional)</div>
+          <label class="sr-check">
+            <input type="checkbox" id="compress-flac" />
+            <span><b>FLAC lossless</b> — compressão sem perder 1 bit (fica ~50% do WAV)</span>
+          </label>
+          <label class="sr-check">
+            <input type="checkbox" id="compress-m4a" />
+            <span><b>M4A AAC 96 kbps</b> — compacto (~12% do WAV, ~440 MB a cada 10h), som indistinguível na fala</span>
+          </label>
+        </div>
         <div class="cta-row">
           <button type="button" class="btn btn-primary" id="start-btn" disabled>
             <span class="btn-label">INICIAR SÍNTESE NEURAL</span>
@@ -383,6 +394,7 @@
           <label class="follow-label"><input type="checkbox" id="follow-job-check" checked /> Acompanhar</label>
           <button type="button" class="btn btn-mini" id="pause-list-btn">⏸ Pausar lista</button>
         </div>
+        <div class="downloads-bar" id="downloads-bar" hidden></div>
         <div class="segments-list" id="segments-list">
           <div class="empty-state" id="empty-state">
             <div class="empty-pulse"></div>

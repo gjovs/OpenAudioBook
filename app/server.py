@@ -142,6 +142,9 @@ async def create_job_endpoint(
     keep_warm: bool = Form(False),
     skip_front_matter: bool = Form(True),
     speech_speed: float = Form(1.0),
+    compress_flac: bool = Form(False),
+    compress_m4a: bool = Form(False),
+    compress_bitrate: str = Form("96k"),
     ref_audio: UploadFile | None = File(None),
 ):
     if engine not in ("magpie", "chatterbox", "omnivoice"):
@@ -205,6 +208,9 @@ async def create_job_endpoint(
             keep_warm=keep_warm,
             skip_front_matter=skip_front_matter,
             speech_speed=speech_speed,
+            compress_flac=compress_flac,
+            compress_m4a=compress_m4a,
+            compress_bitrate=compress_bitrate,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Erro ao processar PDF: {e}") from e
@@ -404,17 +410,27 @@ def get_job_endpoint(job_id: str):
 
 
 @app.get("/api/jobs/{job_id}/download")
-def download_job_endpoint(job_id: str, variant: str = "master"):
+def download_job_endpoint(job_id: str, variant: str = "master", fmt: str = "wav"):
     job = jobs.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job não encontrado.")
-    fname = "audiobook_no_sr.wav" if variant == "no_sr" else "audiobook.wav"
-    wav_path = config.JOBS_DIR / job_id / fname
+    fmt_clean = fmt.lower() if fmt.lower() in ("wav", "flac", "m4a") else "wav"
+    base = "audiobook_no_sr" if variant == "no_sr" else "audiobook"
+    wav_path = config.JOBS_DIR / job_id / f"{base}.{fmt_clean}"
+    if not wav_path.is_file() and fmt_clean != "wav":
+        alt_names = (
+            ("audiobook_nosr.flac",) if fmt_clean == "flac" and variant == "no_sr"
+            else ("audiobook_nosr.m4a",) if fmt_clean == "m4a" and variant == "no_sr"
+            else ("audiobook_sr.flac",) if fmt_clean == "flac"
+            else ("audiobook_sr.m4a",)
+        )
+        wav_path = next((config.JOBS_DIR / job_id / a for a in alt_names if (config.JOBS_DIR / job_id / a).is_file()), wav_path)
     if not wav_path.is_file():
-        raise HTTPException(status_code=404, detail="Áudio completo ainda não disponível.")
+        raise HTTPException(status_code=404, detail=f"Áudio ({fmt_clean}) ainda não disponível.")
     stem = Path(job.get("filename", "audiobook")).stem
-    suffix = "_ptbr_sem_sr.wav" if variant == "no_sr" else "_ptbr.wav"
-    return FileResponse(str(wav_path), media_type="audio/wav", filename=f"{stem}{suffix}")
+    suffix = "_ptbr_sem_sr" if variant == "no_sr" else "_ptbr"
+    media = {"wav": "audio/wav", "flac": "audio/flac", "m4a": "audio/mp4"}[fmt_clean]
+    return FileResponse(str(wav_path), media_type=media, filename=f"{stem}{suffix}.{fmt_clean}")
 
 
 @app.get("/api/jobs/{job_id}/segments/{idx}.wav")

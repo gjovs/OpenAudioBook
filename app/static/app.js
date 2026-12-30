@@ -854,6 +854,8 @@
     fd.append("instruct", sendInstruct);
     fd.append("prosody_mode", $("prosody-mode").value);
     fd.append("keep_warm", $("keep-warm").checked ? "true" : "false");
+    if ($("compress-flac")) fd.append("compress_flac", $("compress-flac").checked ? "true" : "false");
+    if ($("compress-m4a")) fd.append("compress_m4a", $("compress-m4a").checked ? "true" : "false");
     if ($("speech-speed")) fd.append("speech_speed", $("speech-speed").value || "1.0");
     if (state.engine === "chatterbox" && $("ref-audio-input").files[0]) {
       fd.append("ref_audio", $("ref-audio-input").files[0]);
@@ -955,7 +957,7 @@
       nodes.pdf = "done"; nodes.lang = "done"; nodes.translate = "active";
     } else if (job.stage === "transcribing_ref") {
       nodes.pdf = "done"; nodes.lang = "active";
-    } else if (job.stage === "synthesizing" || job.stage === "super_resolving" || job.stage === "starting_engine" || job.stage === "freeing_vram") {
+    } else if (job.stage === "synthesizing" || job.stage === "super_resolving" || job.stage === "compressing" || job.stage === "mastering_audio" || job.stage === "starting_engine" || job.stage === "freeing_vram") {
       nodes.pdf = "done"; nodes.lang = "done";
       nodes.translate = "done";
       nodes.synthesize = "active";
@@ -1205,6 +1207,18 @@
       } else {
         dlNoSr.hidden = true;
       }
+    }
+    const dlBar = $("downloads-bar");
+    if (dlBar) {
+      const items = Array.isArray(job.downloads) ? job.downloads : [];
+      const sig = items.map((d) => `${d.key}:${d.size_mb}`).join("|");
+      if (state._dlBarSig !== sig) {
+        state._dlBarSig = sig;
+        dlBar.innerHTML = items
+          .map((d) => `<a class="dl-chip" href="${d.url}" download>${escapeHtml(d.label)} (${d.size_mb >= 1000 ? (d.size_mb / 1000).toFixed(2) + " GB" : d.size_mb + " MB"})</a>`)
+          .join("");
+      }
+      dlBar.hidden = items.length === 0;
     }
 
     updatePipeline(job);

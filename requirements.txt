@@ -24,3 +24,4 @@ scipy>=1.11
 huggingface-hub>=0.23
 tqdm>=4.66
 soxr>=0.4,<1.0
+imageio-ffmpeg>=0.4.9,<1.0

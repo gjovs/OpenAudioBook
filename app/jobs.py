@@ -132,10 +132,58 @@ def public_job(job: dict, include_texts: bool = True) -> dict:
             "load_s": job.get("load_s"),
             "last_rtfx": last_done_seg.get("rtfx") if last_done_seg else None,
         },
+        "compress_flac": bool(job.get("compress_flac")),
+        "compress_m4a": bool(job.get("compress_m4a")),
         "audio_url": job.get("audio_url") if job["status"] in ("completed", "partial") else None,
         "audio_no_sr_url": (f"/api/jobs/{job['id']}/download?variant=no_sr" if (_job_dir(job["id"]) / "audiobook_no_sr.wav").is_file() else None),
+        "downloads": _available_downloads(job),
         "segments": segs_out,
     }
+
+
+def _available_downloads(job: dict) -> list[dict]:
+    jdir = _job_dir(job["id"])
+    jid = job["id"]
+    sr_flag = bool(job.get("sr_applied") or job.get("use_sr"))
+    items = [
+        ("master_wav", "WAV master" + (" (com SR)" if sr_flag else ""), ["audiobook.wav"], f"/api/jobs/{jid}/download"),
+        ("master_flac", "FLAC lossless" + (" (com SR)" if sr_flag else ""), ["audiobook.flac", "audiobook_sr.flac"], f"/api/jobs/{jid}/download?fmt=flac"),
+        ("master_m4a", "M4A compacto" + (" (com SR)" if sr_flag else ""), ["audiobook.m4a", "audiobook_sr.m4a"], f"/api/jobs/{jid}/download?fmt=m4a"),
+        ("no_sr_wav", "WAV sem SR", ["audiobook_no_sr.wav"], f"/api/jobs/{jid}/download?variant=no_sr"),
+        ("no_sr_flac", "FLAC lossless sem SR", ["audiobook_no_sr.flac", "audiobook_nosr.flac"], f"/api/jobs/{jid}/download?variant=no_sr&fmt=flac"),
+        ("no_sr_m4a", "M4A compacto sem SR", ["audiobook_no_sr.m4a", "audiobook_nosr.m4a"], f"/api/jobs/{jid}/download?variant=no_sr&fmt=m4a"),
+    ]
+    out = []
+    for key, label, fnames, url in items:
+        p = next((jdir / f for f in fnames if (jdir / f).is_file()), None)
+        if p is not None:
+            out.append({"key": key, "label": label, "url": url, "size_mb": round(p.stat().st_size / 1e6, 1)})
+    return out
+
+
+def _maybe_compress_outputs(job: dict, jdir: Path) -> None:
+    want = []
+    if job.get("compress_flac"):
+        want.append("flac")
+    if job.get("compress_m4a"):
+        want.append("m4a")
+    if not want:
+        return
+    from .compression import compress_master_file
+
+    _set_stage(job, "compressing", f"Comprimindo masters para download ({', '.join(f.upper() for f in want)})...")
+    _save_manifest(job)
+    summary: dict = {"errors": {}}
+    targets = [jdir / "audiobook.wav"]
+    no_sr_wav = jdir / "audiobook_no_sr.wav"
+    if no_sr_wav.is_file() and job.get("sr_applied"):
+        targets.append(no_sr_wav)
+    for wav_p in targets:
+        r = compress_master_file(wav_p, want, m4a_bitrate=str(job.get("compress_bitrate") or "96k"))
+        for k, v in (r.get("outputs") or {}).items():
+            summary.setdefault(wav_p.stem, {})[k] = v
+        summary["errors"].update(r.get("errors") or {})
+    job["compression"] = summary
 
 
 def get_job(job_id: str) -> dict | None:
@@ -189,6 +237,9 @@ def create_job(
     keep_warm: bool = False,
     skip_front_matter: bool = True,
     speech_speed: float = 1.0,
+    compress_flac: bool = False,
+    compress_m4a: bool = False,
+    compress_bitrate: str = "96k",
 ) -> dict:
     ext = Path(filename).suffix.lower()
     if ext not in SUPPORTED_EXTS:
@@ -254,6 +305,9 @@ def create_job(
         "profile_id": profile_id,
         "prosody_mode": prosody_mode,
         "keep_warm": bool(keep_warm),
+        "compress_flac": bool(compress_flac),
+        "compress_m4a": bool(compress_m4a),
+        "compress_bitrate": compress_bitrate if compress_bitrate in ("48k", "64k", "80k", "96k", "128k") else "96k",
         "speech_speed": round(float(speech_speed), 3),
         "breaths_added": 0,
         "pages": {
@@ -803,10 +857,15 @@ def _synthesize_with_omnivoice(job: dict) -> None:
         shutil.copyfile(str(no_sr_path), str(jdir / "audiobook.wav"))
     job["final_sample_rate"] = target_sr
     job["audio_url"] = f"/api/jobs/{job['id']}/download"
+    try:
+        _maybe_compress_outputs(job, jdir)
+    except Exception as cmp_err:
+        job["compression_error"] = str(cmp_err)[:200]
     job["status"] = "partial" if job.get("cancel_requested") else "completed"
     job["stage"] = "done"
     extra = f" · {job['breaths_added']} respiros sutis" if job["prosody_mode"] != "off" else ""
-    job["stage_label"] = f"Audiobook concluído em {job['final_sample_rate']} Hz ({'SR neural' if job.get('sr_applied') else 'resample sinc'}){extra}"
+    comp_note = " · FLAC/M4A disponíveis" if job.get("compression") else ""
+    job["stage_label"] = f"Audiobook concluído em {job['final_sample_rate']} Hz ({'SR neural' if job.get('sr_applied') else 'resample sinc'}){extra}{comp_note}"
     job["finished_at"] = _now()
     job["finished_ts"] = time.time()
     _save_manifest(job)
@@ -829,6 +888,10 @@ def _finalize_job(job: dict, jdir: Path, partial: bool = False) -> None:
         merged.unlink(missing_ok=True)
         job["final_sample_rate"] = target_sr
         job["audio_url"] = f"/api/jobs/{job['id']}/download"
+        try:
+            _maybe_compress_outputs(job, jdir)
+        except Exception as cmp_err:
+            job["compression_error"] = str(cmp_err)[:200]
     job["status"] = "partial" if (partial or job.get("cancel_requested")) else "completed"
     job["stage"] = "done"
     job["stage_label"] = "Audiobook concluído" if job["status"] == "completed" else "Processamento parcial"

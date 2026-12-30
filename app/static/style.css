@@ -433,6 +433,19 @@ input[type="range"] { accent-color: var(--cyan); cursor: pointer; }
 .btn-download:hover { box-shadow: 0 0 20px rgba(0,245,255,0.3); }
 .btn-download.disabled { pointer-events: none; opacity: 0.4; }
 
+.downloads-bar {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  padding: 10px 12px; margin: 10px 0; border-radius: 10px;
+  background: rgba(0, 245, 255, 0.04); border: 1px solid rgba(0, 245, 255, 0.2);
+}
+.downloads-bar::before { content: "⬇ Downloads prontos:"; font-size: 11px; color: var(--muted); margin-right: 4px; }
+.dl-chip {
+  font-size: 11px; padding: 6px 10px; border-radius: 8px; text-decoration: none;
+  background: rgba(0, 245, 255, 0.1); color: var(--cyan); border: 1px solid rgba(0, 245, 255, 0.35);
+  transition: background 0.15s ease;
+}
+.dl-chip:hover { background: rgba(0, 245, 255, 0.22); }
+
 @media (max-width: 820px) {
   .hud-header { flex-direction: column; align-items: stretch; }
   .gpu-hud { min-width: 0; }
