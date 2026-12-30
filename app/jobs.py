@@ -133,6 +133,7 @@ def public_job(job: dict, include_texts: bool = True) -> dict:
             "last_rtfx": last_done_seg.get("rtfx") if last_done_seg else None,
         },
         "audio_url": job.get("audio_url") if job["status"] in ("completed", "partial") else None,
+        "audio_no_sr_url": (f"/api/jobs/{job['id']}/download?variant=no_sr" if (_job_dir(job["id"]) / "audiobook_no_sr.wav").is_file() else None),
         "segments": segs_out,
     }
 
@@ -748,46 +749,58 @@ def _synthesize_with_omnivoice(job: dict) -> None:
         job["breaths_added"] = job.get("breaths_added", 0) + master_breaths
     _save_manifest(job)
 
-    master_arr_read, native_rate = sf.read(str(master_native), dtype="float32")
+    from .mastering import resample_wav_file as resample_wav_stream, stitch_sr_wav_file
+
+    # Always produce the non-SR master (48 kHz) via streaming (constant RAM even for 20h books)
+    _set_stage(job, "mastering_audio", "Gerando audiobook master sem SR (resample soxr VHQ em streaming)...")
+    _save_manifest(job)
+    no_sr_path = jdir / "audiobook_no_sr.wav"
+    resample_wav_stream(master_native, no_sr_path, target_sr=target_sr)
+
     if job.get("use_sr", True) and len(done_segs) > 0:
-        _set_stage(job, "super_resolving", "Super-resolução neural MossFormer2 SR em blocos (com crossfade)...")
+        _set_stage(job, "super_resolving", "Super-resolução neural MossFormer2 SR em blocos de 2 min (com checkpoint em disco)...")
+        _save_manifest(job)
         fluid_runtime.unload_models(["omnivoice"])
-        from .mastering import stitch_sr_chunks
+        sr_out_path = jdir / "audiobook_sr_tmp.wav"
 
         def _sr_fn(in_p, out_p):
             w_s = fluid_runtime.super_resolve_48k(in_p, out_p)
-            return sf.read(str(out_p), dtype="float32")
+            arr, sr_real = sf.read(str(out_p), dtype="float32")
+            return arr, sr_real
 
         t_sr0 = time.perf_counter()
 
         def _sr_prog(done_c, total_c):
             if done_c % 2 == 0 or done_c == total_c:
                 _set_stage(job, "super_resolving", f"Super-resolução neural MossFormer2 SR · bloco {done_c}/{total_c} ({round(done_c/total_c*100)}%)...")
+                job["stats"] = {**job.get("stats", {}), "sr_done_chunks": done_c, "sr_total_chunks": total_c}
                 _save_manifest(job)
 
+        failed_chunks = 0
+        total_chunks = 0
         try:
-            sr_arr, failed_chunks = stitch_sr_chunks(
-                master_arr_read, native_rate, 48000, _sr_fn,
-                chunk_sec=240.0, overlap_sec=1.0, on_progress=_sr_prog,
-                work_dir=jdir / "sr_work",
+            failed_chunks, total_chunks = stitch_sr_wav_file(
+                master_native, sr_out_path, 48000, _sr_fn,
+                chunk_sec=120.0, overlap_sec=1.0, on_progress=_sr_prog,
+                work_dir=jdir / "sr_stream_work",
             )
             job["sr_s"] = round(time.perf_counter() - t_sr0, 2)
             job["sr_failed_chunks"] = failed_chunks
             job["sr_applied"] = failed_chunks == 0
-            if failed_chunks == 0 and len(sr_arr) > 0:
-                final_arr = resample_mastered(sr_arr, 48000, target_sr)
+            if sr_out_path.is_file():
+                os.replace(str(sr_out_path), str(jdir / "audiobook.wav"))
             else:
-                final_arr = resample_mastered(master_arr_read, native_rate, target_sr)
+                import shutil
+                shutil.copyfile(str(no_sr_path), str(jdir / "audiobook.wav"))
                 job["sr_applied"] = False
-                job["sr_fallback_reason"] = f"{failed_chunks} bloco(s) do SR falharam; fallback para soxr VHQ"
         except Exception as sr_err:
             job["sr_applied"] = False
-            job["sr_fallback_reason"] = f"SR abortado ({str(sr_err)[:120]}); fallback automático para soxr VHQ"
-            final_arr = resample_mastered(master_arr_read, native_rate, target_sr)
+            job["sr_fallback_reason"] = f"SR abortado ({str(sr_err)[:120]}); entregue master sem SR"
+            import shutil
+            shutil.copyfile(str(no_sr_path), str(jdir / "audiobook.wav"))
     else:
-        final_arr = resample_mastered(master_arr_read, native_rate, target_sr)
-
-    sf.write(str(jdir / "audiobook.wav"), final_arr, target_sr, subtype="PCM_16")
+        import shutil
+        shutil.copyfile(str(no_sr_path), str(jdir / "audiobook.wav"))
     job["final_sample_rate"] = target_sr
     job["audio_url"] = f"/api/jobs/{job['id']}/download"
     job["status"] = "partial" if job.get("cancel_requested") else "completed"

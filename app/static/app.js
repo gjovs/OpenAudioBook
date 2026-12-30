@@ -1192,9 +1192,19 @@
     if (job.audio_url) {
       dl.href = job.audio_url;
       dl.classList.remove("disabled");
+      if (job.stats && job.stats.sr_applied) dl.textContent = "⬇ Baixar WAV (com SR)";
     } else {
       dl.href = "#";
       dl.classList.add("disabled");
+    }
+    const dlNoSr = $("download-nosr-btn");
+    if (dlNoSr) {
+      if (job.audio_no_sr_url) {
+        dlNoSr.href = job.audio_no_sr_url;
+        dlNoSr.hidden = false;
+      } else {
+        dlNoSr.hidden = true;
+      }
     }
 
     updatePipeline(job);

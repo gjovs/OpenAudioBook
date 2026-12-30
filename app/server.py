@@ -404,15 +404,17 @@ def get_job_endpoint(job_id: str):
 
 
 @app.get("/api/jobs/{job_id}/download")
-def download_job_endpoint(job_id: str):
+def download_job_endpoint(job_id: str, variant: str = "master"):
     job = jobs.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job não encontrado.")
-    wav_path = config.JOBS_DIR / job_id / "audiobook.wav"
+    fname = "audiobook_no_sr.wav" if variant == "no_sr" else "audiobook.wav"
+    wav_path = config.JOBS_DIR / job_id / fname
     if not wav_path.is_file():
         raise HTTPException(status_code=404, detail="Áudio completo ainda não disponível.")
     stem = Path(job.get("filename", "audiobook")).stem
-    return FileResponse(str(wav_path), media_type="audio/wav", filename=f"{stem}_ptbr.wav")
+    suffix = "_ptbr_sem_sr.wav" if variant == "no_sr" else "_ptbr.wav"
+    return FileResponse(str(wav_path), media_type="audio/wav", filename=f"{stem}{suffix}")
 
 
 @app.get("/api/jobs/{job_id}/segments/{idx}.wav")

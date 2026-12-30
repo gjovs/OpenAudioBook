@@ -11,6 +11,8 @@ Pure numpy/scipy DSP (runs in milliseconds per segment on CPU):
 
 from __future__ import annotations
 
+import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -174,3 +176,200 @@ def stitch_sr_chunks(
         blended = merged[-n_ov:] * fade_out + nxt[:n_ov] * fade_in
         merged = np.concatenate([merged[:-n_ov], blended, nxt[n_ov:]])
     return merged, failed
+
+
+def _window_cuts(total: int, step: int) -> list[int]:
+    cuts = list(range(0, total, step))
+    if cuts[-1] != total:
+        cuts.append(total)
+    return cuts
+
+
+def _run_streaming_windows(
+    in_path: Path,
+    out_path: Path,
+    out_sr: int,
+    block_fn,
+    chunk_sec: float,
+    overlap_sec: float,
+    cache_blocks: bool = False,
+    work_dir: Path | None = None,
+    on_progress=None,
+) -> tuple[int, int]:
+    """Stream a long WAV window-by-window using O(1 window) RAM and disk checkpoints.
+
+    block_fn(in_wav_path, tmp_out_wav_path) -> (float32_array, sample_rate, cache_ok).
+    Only blocks with cache_ok=True are written to the checkpoint store; a rerun
+    rebuilds the stitched output from cached blocks and recomputes only missing ones.
+    Returns (n_windows, out_sr).
+    """
+    import tempfile
+    import soundfile as sf
+
+    in_path = Path(in_path)
+    out_path = Path(out_path)
+    with sf.SoundFile(str(in_path), "r") as src:
+        sr_in = src.samplerate
+        total = src.frames
+    if total <= 0:
+        raise ValueError(f"WAV de entrada vazio: {in_path}")
+
+    step = max(1, int(chunk_sec * sr_in))
+    ov = max(1, int(overlap_sec * sr_in))
+    cuts = _window_cuts(total, step)
+    windows = []
+    for i in range(len(cuts) - 1):
+        s = max(0, cuts[i] - ov)
+        e = min(total, cuts[i + 1] + ov)
+        windows.append((s, e, cuts[i], cuts[i + 1]))
+
+    blocks_dir = (Path(work_dir) / "blocks") if (cache_blocks and work_dir) else None
+    if blocks_dir is not None:
+        blocks_dir.mkdir(parents=True, exist_ok=True)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out_path.with_suffix(out_path.suffix + ".partial")
+
+    tail = None
+
+    with tempfile.TemporaryDirectory(prefix="oab_stream_") as tmpdir:
+        tmp_root = Path(tmpdir)
+        with sf.SoundFile(str(tmp_out), "w", samplerate=out_sr, channels=1, subtype="PCM_16", format="WAV") as dst:
+            for idx, (s, e, cut_lo, cut_hi) in enumerate(windows):
+                blk_path = blocks_dir / f"block_{idx:05d}.wav" if blocks_dir is not None else None
+                arr = None
+                cur_sr = out_sr
+                if blk_path is not None and blk_path.is_file():
+                    try:
+                        info = sf.info(str(blk_path))
+                        if info.frames > 0 and abs(info.duration - (e - s) / float(sr_in)) < 5.0:
+                            arr, cur_sr = sf.read(str(blk_path), dtype="float32")
+                    except Exception:
+                        arr = None
+                if arr is None:
+                    with sf.SoundFile(str(in_path), "r") as src:
+                        src.seek(s)
+                        seg = src.read(e - s, dtype="float32")
+                    tmp_in = tmp_root / f"in_{idx:05d}.wav"
+                    tmp_out_w = tmp_root / f"out_{idx:05d}.wav"
+                    sf.write(str(tmp_in), seg, sr_in, subtype="PCM_16")
+                    arr, cur_sr, cache_ok = block_fn(tmp_in, tmp_out_w)
+                    arr = np.asarray(arr, dtype=np.float32)
+                    if cur_sr != out_sr:
+                        import soxr
+                        arr = soxr.resample(arr, cur_sr, out_sr, quality="VHQ").astype(np.float32)
+                        cur_sr = out_sr
+                    if cache_ok and blk_path is not None:
+                        sf.write(str(blk_path), arr, out_sr, subtype="PCM_16")
+                    tmp_in.unlink(missing_ok=True)
+                    tmp_out_w.unlink(missing_ok=True)
+
+                scale = float(cur_sr) / float(sr_in)
+                i0 = max(0, min(len(arr), int(round((cut_lo - ov - s) * scale)))) if idx > 0 else 0
+                i1 = max(i0, min(len(arr), int(round((min(e, cut_lo + ov) - s) * scale)))) if idx > 0 else 0
+
+                if idx > 0 and tail is not None and len(tail) > 0 and i1 > i0:
+                    n_ov = min(len(tail), i1 - i0)
+                    t = np.linspace(0.0, np.pi / 2, n_ov, dtype=np.float32)
+                    blended = tail[:n_ov] * np.cos(t) + arr[i0:i0 + n_ov] * np.sin(t)
+                    dst.write(blended)
+                    rest_start = i0 + n_ov
+                else:
+                    rest_start = 0
+
+                if idx < len(windows) - 1:
+                    hold_idx = max(rest_start, min(len(arr), int(round((cut_hi - ov - s) * scale))))
+                    dst.write(arr[rest_start:hold_idx])
+                    tail = arr[hold_idx:].copy()
+                else:
+                    dst.write(arr[rest_start:])
+                    tail = None
+
+                if on_progress is not None:
+                    on_progress(idx + 1, len(windows))
+
+    os.replace(str(tmp_out), str(out_path))
+    return len(windows), out_sr
+
+
+def resample_wav_file(
+    in_path: Path,
+    out_path: Path,
+    target_sr: int = 48000,
+    chunk_sec: float = 120.0,
+    overlap_sec: float = 0.25,
+    on_progress=None,
+) -> Path:
+    """Resample a long WAV file (e.g. 24 kHz master) to target_sr with constant RAM."""
+    import soundfile as sf
+    import soxr
+
+    def _blk(in_w, out_w):
+        arr, sr = sf.read(str(in_w), dtype="float32")
+        out = soxr.resample(arr, sr, target_sr, quality="VHQ").astype(np.float32) if sr != target_sr else arr
+        out = limit_peaks(out, target_sr, ceiling=0.89)
+        return out, target_sr, False
+
+    _run_streaming_windows(
+        Path(in_path), Path(out_path), target_sr, _blk,
+        chunk_sec=chunk_sec, overlap_sec=overlap_sec, cache_blocks=False,
+        on_progress=on_progress,
+    )
+    return Path(out_path)
+
+
+def stitch_sr_wav_file(
+    in_path: Path,
+    out_path: Path,
+    sr_out: int,
+    chunk_fn,
+    chunk_sec: float = 120.0,
+    overlap_sec: float = 1.0,
+    on_progress=None,
+    work_dir: Path | None = None,
+    max_retries: int = 2,
+) -> tuple[int, int]:
+    """Run neural SR over a long master WAV streaming from disk with per-block checkpoints.
+
+    Returns (failed_chunks, total_chunks). Only genuinely neural blocks are cached;
+    blocks that fail after retries fall back to soxr VHQ for this run only and stay
+    eligible for neural recomputation on a subsequent call.
+    """
+    import soundfile as sf
+    import soxr
+
+    work_dir = Path(work_dir) if work_dir else Path(out_path).parent / "sr_stream_work"
+    failed_blocks: set[int] = set()
+
+    def _blk(in_w, out_w):
+        idx = int(Path(in_w).stem.split("_")[-1])
+        last_err = None
+        for _attempt in range(max_retries + 1):
+            try:
+                arr, sr = chunk_fn(Path(in_w), Path(out_w))
+                arr = np.asarray(arr, dtype=np.float32)
+                if len(arr) == 0 or not np.all(np.isfinite(arr)):
+                    raise RuntimeError("SR retornou bloco vazio ou nao-finito")
+                return arr, sr, True
+            except Exception as e:
+                last_err = e
+                time.sleep(2.0)
+        failed_blocks.add(idx)
+        print(f"[SR streaming] bloco {idx} falhou apos retries ({last_err}); fallback soxr so neste bloco", flush=True)
+        raw, raw_sr = sf.read(str(in_w), dtype="float32")
+        return soxr.resample(raw, raw_sr, sr_out, quality="VHQ").astype(np.float32), sr_out, False
+
+    info = sf.info(str(in_path))
+    sr_in = info.samplerate
+    step = max(1, int(chunk_sec * sr_in))
+    total_w = len(_window_cuts(info.frames, step)) - 1
+
+    def _prog(done, _total):
+        if on_progress is not None:
+            on_progress(done, total_w)
+
+    _run_streaming_windows(
+        Path(in_path), Path(out_path), sr_out, _blk,
+        chunk_sec=chunk_sec, overlap_sec=overlap_sec, cache_blocks=True,
+        work_dir=work_dir, on_progress=_prog,
+    )
+    return len(failed_blocks), total_w
