@@ -23,6 +23,7 @@ DEFAULT_FLUID_REF_TXT = DEFAULT_FLUID_REF.with_suffix(".txt")
 
 NEMO_SERVE_HOST = os.environ.get("NEMO_SERVE_HOST", "127.0.0.1")
 NEMO_SERVE_PORT = int(os.environ.get("NEMO_SERVE_PORT", "8765"))
+NMT_SERVER_PORT = int(os.environ.get("NMT_SERVER_PORT", "8766"))
 NEMO_DEVICE = os.environ.get("NEMO_DEVICE", "cuda:0")
 
 
