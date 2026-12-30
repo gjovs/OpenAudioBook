@@ -1,0 +1,23 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Local runtimes and model weights (downloaded by bootstrap.ps1)
+runtime/
+models/
+*.gguf
+*.nemo
+*.safetensors
+
+# User uploads and generated audiobooks (never commit private books)
+data/*
+!data/.gitkeep
+*.wav
+*.mp3
+*.flac
+!refs/pt_br_f2.wav
+
+*.log
+.env
