@@ -70,6 +70,43 @@ if (-not (Test-Path $NmtGguf)) {
     & curl.exe -fSL --retry 3 -o $NmtGguf "https://huggingface.co/bankiel-nv/Riva-Translate-4B-Instruct-v2-GGUF/resolve/main/riva-translate-4b-instruct-v2-Q4_K_M.gguf"
 }
 
+# 4b. audio.cpp native C++ runtime (OmniVoice Fluido + MossFormer2 SR + Parakeet ASR)
+$AcServer = Get-ChildItem -Recurse "runtime" -Filter audiocpp_server.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $AcServer) {
+    New-Item -ItemType Directory -Force -Path "runtime\audio-cpp\app" | Out-Null
+    $acBase = "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.10-preview"
+    $acPkgs = @(
+        @{ File = "audio-bin-cuda12.zip"; Url = "$acBase/audio-v0.9.10-preview-bin-windows-x64-cuda12.4.zip"; Sha = "cc7571c5a2181002818d93a47e98d3aa3a99fa69b6f0ac956e8a6ccaa843872d" },
+        @{ File = "audio-cudart-cuda12.zip"; Url = "$acBase/audio-v0.9.10-preview-cudart-windows-x64-cuda12.4.zip"; Sha = "435e6c7b094a3339ba8feedbbed533b62b7108847439b2ff5e011127fff0f55e" }
+    )
+    foreach ($p in $acPkgs) {
+        $dest = Join-Path "runtime\downloads" $p.File
+        Write-Host "Baixando $($p.File)..." -ForegroundColor Yellow
+        & curl.exe -fSL --retry 3 -o $dest $p.Url
+        $actual = (Get-FileHash -Algorithm SHA256 $dest).Hash.ToLowerInvariant()
+        if ($actual -ne $p.Sha) {
+            throw "SHA-256 divergente em $($p.File) (esperado $($p.Sha), obtido $actual)"
+        }
+        Write-Host "SHA-256 verificado: $($p.File)" -ForegroundColor Green
+        Expand-Archive -Force -Path $dest -DestinationPath "runtime\audio-cpp\app"
+    }
+}
+
+# 4c. Fluid voice + neural SR + ASR GGUF models (Hugging Face)
+$GgufDownloads = @(
+    @{ Dir = "models\omnivoice"; Name = "omnivoice-q8_0.gguf"; Url = "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/OmniVoice-GGUF/omnivoice-q8_0.gguf" },
+    @{ Dir = "models\mossformer-sr"; Name = "mossformer2-sr-48k-f16.gguf"; Url = "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/MossFormer2-GGUF/mossformer2-sr-48k-f16.gguf" },
+    @{ Dir = "models\asr"; Name = "parakeet-tdt-0.6b-v3-q8_0.gguf"; Url = "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-q8_0.gguf" }
+)
+foreach ($m in $GgufDownloads) {
+    New-Item -ItemType Directory -Force -Path $m.Dir | Out-Null
+    $dest = Join-Path $m.Dir $m.Name
+    if (-not (Test-Path $dest)) {
+        Write-Host "Baixando $($m.Name)..." -ForegroundColor Yellow
+        & curl.exe -fSL --retry 3 -o $dest $m.Url
+    }
+}
+
 # 5. Chatterbox pt-BR weights (optional expressive engine)
 if (-not $SkipChatterbox) {
     $CbDir = "models\cb-ptbr"
