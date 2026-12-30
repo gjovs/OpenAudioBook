@@ -24,6 +24,7 @@ import requests
 import soundfile as sf
 
 from . import config
+from .engines import ACTIVE_CHILD_PROCS, _kill_process_tree
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -40,7 +41,7 @@ class FluidVoiceRuntime:
 
     def _server_alive(self) -> bool:
         try:
-            r = self.session.get(f"{self.base_url}/health", timeout=3)
+            r = self.session.get(f"{self.base_url}/health", timeout=(0.25, 0.5))
             return r.status_code == 200
         except Exception:
             return False
@@ -95,6 +96,7 @@ class FluidVoiceRuntime:
             cmd, cwd=str(config.PROJECT_ROOT), stdout=log_f, stderr=subprocess.STDOUT,
             creationflags=CREATE_NO_WINDOW,
         )
+        ACTIVE_CHILD_PROCS.add(self.proc)
         try:
             self.pid_file.write_text(str(self.proc.pid))
         except Exception:
@@ -178,22 +180,25 @@ class FluidVoiceRuntime:
         except Exception:
             pass
 
-    def stop(self) -> None:
-        if self._server_alive():
-            self.unload_models(None)
+    def stop(self, force: bool = False) -> None:
         proc = self.proc
         self.proc = None
+        ACTIVE_CHILD_PROCS.discard(proc)
+        if not force and proc is not None and proc.poll() is None and self._server_alive():
+            self.unload_models(None)
         if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=10)
+            if force:
+                _kill_process_tree(proc)
+            else:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    _kill_process_tree(proc)
         elif self.pid_file.is_file():
             try:
                 pid = int(self.pid_file.read_text().strip())
-                check = subprocess.run(["tasklist", "/FI", f"PID eq {pid}"], capture_output=True, text=True)
+                check = subprocess.run(["tasklist", "/FI", f"PID eq {pid}"], capture_output=True, text=True, timeout=5)
                 if "audiocpp_server" in check.stdout.lower():
                     subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
             except Exception:
@@ -202,6 +207,7 @@ class FluidVoiceRuntime:
             self.pid_file.unlink(missing_ok=True)
         except Exception:
             pass
+
 
 
 fluid_runtime = FluidVoiceRuntime()

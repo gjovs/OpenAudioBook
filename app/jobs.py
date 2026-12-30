@@ -10,14 +10,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import config
-from .engines import MagpieRuntime, merge_wavs, translate_lines_via_cli
+from .engines import ACTIVE_CHILD_PROCS, MagpieRuntime, PersistentNmt, _kill_process_tree, kill_all_active_children, merge_wavs, translate_lines_via_cli
 from .documents import SUPPORTED_EXTS, extract_segments
 from .fluid_runtime import fluid_runtime, resample_wav_file, transcribe_and_trim_reference
 from .language import needs_translation
+from .mastering import master_waveform, resample_mastered
 from .prosody import assemble_between_segments, assemble_phrases, split_into_phrases
 from .voice_profiles import get_profile as get_voice_profile
 
 runtime = MagpieRuntime()
+nmt_runtime = PersistentNmt()
 
 _jobs: dict[str, dict] = {}
 _lock = threading.RLock()
@@ -70,8 +72,15 @@ def public_job(job: dict, include_texts: bool = True) -> dict:
         segs_out.append(item)
 
     done_count = sum(1 for s in job["segments"] if s["status"] == "done")
+    translated_count = sum(1 for s in job["segments"] if (not s.get("needs_translation")) or (s.get("status") != "queued" and bool(s.get("text_ptbr"))))
     total = len(job["segments"])
     total_audio_s = round(sum(s.get("audio_s") or 0.0 for s in job["segments"] if s["status"] == "done"), 2)
+    done_segs_live = [s for s in job["segments"] if s["status"] == "done"]
+    last_done_seg = done_segs_live[-1] if done_segs_live else None
+    live_t3_tok_s = job.get("avg_t3_tok_s")
+    if live_t3_tok_s is None and done_segs_live:
+        toks_vals = [s["t3_tok_s"] for s in done_segs_live if s.get("t3_tok_s")]
+        live_t3_tok_s = round(sum(toks_vals[-3:]) / len(toks_vals[-3:]), 1) if toks_vals else None
     return {
         "id": job["id"],
         "filename": job["filename"],
@@ -80,8 +89,10 @@ def public_job(job: dict, include_texts: bool = True) -> dict:
         "stage_label": job.get("stage_label", ""),
         "engine": job["engine"],
         "sample_rate": job.get("sample_rate"),
+        "final_sample_rate": job.get("final_sample_rate"),
         "profile_id": job.get("profile_id"),
         "prosody_mode": job.get("prosody_mode"),
+        "keep_warm": job.get("keep_warm"),
         "use_sr": job.get("use_sr"),
         "format": job.get("format", "pdf"),
         "profile_name": job.get("profile_name"),
@@ -90,6 +101,8 @@ def public_job(job: dict, include_texts: bool = True) -> dict:
         "lang_mode": job["lang_mode"],
         "precision": job.get("precision", "fp16"),
         "created_at": job["created_at"],
+        "started_ts": job.get("started_ts"),
+        "finished_ts": job.get("finished_ts"),
         "started_at": job.get("started_at"),
         "finished_at": job.get("finished_at"),
         "error": job.get("error"),
@@ -97,19 +110,22 @@ def public_job(job: dict, include_texts: bool = True) -> dict:
         "pages": job.get("pages"),
         "progress": {
             "done": done_count,
+            "translated": translated_count,
             "total": total,
             "pct": round((done_count / total) * 100, 1) if total else 0.0,
+            "pct_translated": round((translated_count / total) * 100, 1) if total else 0.0,
         },
         "stats": {
             "total_audio_s": total_audio_s,
             "elapsed_s": round((job.get("finished_ts") or time.time()) - (job.get("started_ts") or job.get("created_ts") or time.time()), 1) if job.get("started_ts") else 0.0,
             "effective_rtfx": round(total_audio_s / job["synth_wall_s"], 2) if job.get("synth_wall_s") and total_audio_s else None,
-            "avg_t3_tok_s": job.get("avg_t3_tok_s"),
+            "avg_t3_tok_s": live_t3_tok_s,
             "translation_s": round(job.get("translation_s", 0.0), 2),
             "sr_s": job.get("sr_s"),
             "sr_applied": job.get("sr_applied"),
             "breaths_added": job.get("breaths_added", 0),
             "load_s": job.get("load_s"),
+            "last_rtfx": last_done_seg.get("rtfx") if last_done_seg else None,
         },
         "audio_url": job.get("audio_url") if job["status"] in ("completed", "partial") else None,
         "segments": segs_out,
@@ -164,6 +180,7 @@ def create_job(
     instruct: str = "",
     profile_id: str = "sofia_natural",
     prosody_mode: str = "subtle",
+    keep_warm: bool = False,
 ) -> dict:
     ext = Path(filename).suffix.lower()
     if ext not in SUPPORTED_EXTS:
@@ -222,6 +239,7 @@ def create_job(
         "instruct": instruct,
         "profile_id": profile_id,
         "prosody_mode": prosody_mode,
+        "keep_warm": bool(keep_warm),
         "breaths_added": 0,
         "pages": {
             "from": doc_meta["from"],
@@ -255,7 +273,10 @@ def request_cancel(job_id: str) -> bool:
         job["stage_label"] = "Cancelamento solicitado..."
         proc = job.get("_cb_proc")
         if proc is not None and proc.poll() is None:
-            proc.terminate()
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+            else:
+                proc.terminate()
         _save_manifest(job)
         return True
 
@@ -275,7 +296,9 @@ def _worker_loop() -> None:
         except Exception as e:
             with _lock:
                 job = _jobs.get(job_id)
-                if job and job["status"] not in ("cancelled",):
+                if job and job.get("cancel_requested"):
+                    _mark_cancelled(job)
+                elif job and job["status"] not in ("cancelled",):
                     job["status"] = "failed"
                     job["error"] = str(e)
                     job["stage_label"] = "Falha no processamento"
@@ -319,6 +342,10 @@ def _synthesize_with_magpie(job: dict) -> None:
         _save_manifest(job)
         out_wav = jdir / "segments" / f"seg_{seg['index']:04d}.wav"
         synth_s, audio_s = runtime.synthesize_magpie(seg["text_ptbr"], out_wav, voice=job["voice"])
+        import soundfile as _sf
+        from .mastering import limit_peaks
+        _y, _sr = _sf.read(str(out_wav), dtype="float32")
+        _sf.write(str(out_wav), limit_peaks(master_waveform(_y, _sr), _sr, ceiling=0.89), _sr, subtype="PCM_16")
         job["synth_wall_s"] += synth_s
         seg["gen_s"] = round(synth_s, 3)
         seg["audio_s"] = round(audio_s, 3)
@@ -344,7 +371,10 @@ def _synthesize_with_chatterbox(job: dict) -> None:
 
     if to_translate:
         _set_stage(job, "translating", f"Traduzindo {len(to_translate)} trecho(s) em lote (NMT libera VRAM ao terminar)...")
-        lines, tr_s = translate_lines_via_cli([s["orig_text"] for s in to_translate])
+        lines, tr_s = translate_lines_via_cli([s["orig_text"] for s in to_translate], cancel_check=lambda: bool(job.get("cancel_requested")))
+        if job.get("cancel_requested") or not lines:
+            _mark_cancelled(job)
+            return
         job["translation_s"] = tr_s
         for s, txt in zip(to_translate, lines):
             s["text_ptbr"] = txt
@@ -483,37 +513,60 @@ def _synthesize_with_omnivoice(job: dict) -> None:
     job["ref_transcript_used"] = ref_text if kind == "clone" else ""
     _save_manifest(job)
 
-    to_translate = [s for s in job["segments"] if s["needs_translation"]]
-    for s in job["segments"]:
-        if not s["needs_translation"]:
-            s["text_ptbr"] = s["orig_text"]
-            s["status"] = "translated"
-
-    if to_translate:
-        _set_stage(job, "translating", f"Traduzindo {len(to_translate)} trecho(s) em lote EN -> pt-BR (Riva 4B, libera VRAM ao terminar)...")
-        lines, tr_s = translate_lines_via_cli([s["orig_text"] for s in to_translate])
-        job["translation_s"] = tr_s
-        for s, txt in zip(to_translate, lines):
-            s["text_ptbr"] = txt
-            s["status"] = "translated"
-        _save_manifest(job)
-
-    for s in job["segments"]:
-        if s["status"] != "done":
-            s["status"] = "queued_synth"
-    _save_manifest(job)
-
+    # Warm persistent translation on GPU + warm OmniVoice TTS. Both models are loaded ONCE
+    # and pre-warmed before the loop, so no batch ever pays a model reload cost.
     native_dir = jdir / "native24"
     native_dir.mkdir(parents=True, exist_ok=True)
     synth_wall_sum = 0.0
     kind_label = {"clone": "clone BR nativo", "design": "voice design", "auto": "auto voice"}[kind]
+    import numpy as np
+    import soxr as soxr_local
+    from .mastering import limit_peaks
 
-    for seg in job["segments"]:
+    has_en_segments = any(s.get("needs_translation") for s in job["segments"])
+    warm_nmt = has_en_segments
+    if warm_nmt:
+        _set_stage(job, "starting_engine", "Carregando Riva Translate 4B UMA vez na GPU (modo quente, sem reload por trecho)...")
+        nmt_runtime.ensure_running()
+        _ = nmt_runtime.translate("Hello, how are you?", src="en", dst="pt-BR")
+
+    # Pre-warm TTS model once with a tiny phrase so segment 1 is already at full speed
+    _set_stage(job, "starting_engine", "Aquecendo motor de voz OmniVoice na GPU (aquecimento único por livro)...")
+    warm_wav = jdir / "warmup_voice.wav"
+    fluid_runtime.synthesize_omnivoice(
+        "Olá.", warm_wav,
+        kind=kind, preset_name=preset_name if kind == "clone" else None,
+        ref_wav=ref_wav, ref_text=ref_text, steps=steps, seed=1,
+        instruct=instruct if kind == "design" else None,
+    )
+    warm_wav.unlink(missing_ok=True)
+    _save_manifest(job)
+
+    n_segments = len(job["segments"])
+    for idx, seg in enumerate(job["segments"]):
         if job.get("cancel_requested"):
             _mark_cancelled(job)
             return
+
+        if seg.get("needs_translation"):
+            seg["status"] = "translating"
+            _set_stage(job, "translating", f"Traduzindo {idx + 1}/{n_segments} (Riva 4B quente na GPU · sem reload)...")
+            _save_manifest(job)
+            tr_t0 = time.perf_counter()
+            seg["text_ptbr"] = nmt_runtime.translate(seg["orig_text"], src="en", dst="pt-BR")
+            job["translation_s"] = job.get("translation_s", 0.0) + (time.perf_counter() - tr_t0)
+            seg["status"] = "translated"
+            _save_manifest(job)
+            if job.get("cancel_requested"):
+                _mark_cancelled(job)
+                return
+        else:
+            seg["text_ptbr"] = seg["orig_text"]
+
+        if not seg.get("text_ptbr"):
+            seg["text_ptbr"] = seg["orig_text"]
         seg["status"] = "synthesizing"
-        _set_stage(job, "synthesizing", f"Sintetizando trecho {seg['index'] + 1} · {kind_label} ({steps} passos)...")
+        _set_stage(job, "synthesizing", f"Sintetizando {idx + 1}/{n_segments} · {kind_label} ({steps} passos)...")
         _save_manifest(job)
 
         text = seg["text_ptbr"]
@@ -529,11 +582,14 @@ def _synthesize_with_omnivoice(job: dict) -> None:
                 ref_wav=ref_wav, ref_text=ref_text, steps=steps,
                 seed=42 + seg["index"], instruct=instruct if kind == "design" else None,
             )
-            audio_s = _dur_tts
+            arr, _ = sf.read(str(native_wav), dtype="float32")
         else:
             ph_wavs = []
             gen_s = 0.0
             for p_idx, ph_text in enumerate(phrases):
+                if job.get("cancel_requested"):
+                    _mark_cancelled(job)
+                    return
                 ph_path = native_dir / f"seg_{seg['index']:04d}_ph{p_idx:02d}.wav"
                 w_s, _, ph_sr = fluid_runtime.synthesize_omnivoice(
                     ph_text, ph_path,
@@ -544,18 +600,23 @@ def _synthesize_with_omnivoice(job: dict) -> None:
                 )
                 native_sr = ph_sr
                 gen_s += w_s
-                arr, _ = sf.read(str(ph_path), dtype="float32")
-                ph_wavs.append(arr)
-            assembled, seg_breaths = assemble_phrases(ph_wavs, phrases, native_sr, prosody_mode, seed=500 + seg["index"])
-            sf.write(str(native_wav), assembled, native_sr, subtype="PCM_16")
-            audio_s = len(assembled) / float(native_sr)
+                arr_p, _ = sf.read(str(ph_path), dtype="float32")
+                ph_wavs.append(arr_p)
+            arr, seg_breaths = assemble_phrases(ph_wavs, phrases, native_sr, prosody_mode, seed=500 + seg["index"])
 
+        mastered = master_waveform(arr, native_sr)
+        audio_s = len(mastered) / float(native_sr)
+        sf.write(str(native_wav), mastered, native_sr, subtype="PCM_16")
+
+        prev_arr = soxr_local.resample(mastered, native_sr, target_sr, quality="VHQ") if native_sr != target_sr else mastered
+        prev_arr = limit_peaks(prev_arr.astype(np.float32), target_sr, ceiling=0.89)
         seg_wav = jdir / "segments" / f"seg_{seg['index']:04d}.wav"
-        resample_wav_file(native_wav, target_sr, seg_wav)
+        sf.write(str(seg_wav), prev_arr, target_sr, subtype="PCM_16")
 
         synth_wall_sum += gen_s
         job["breaths_added"] = job.get("breaths_added", 0) + seg_breaths
         seg["status"] = "done"
+        done_now = sum(1 for x in job["segments"] if x["status"] == "done")
         seg["gen_s"] = round(gen_s, 3)
         seg["audio_s"] = round(audio_s, 3)
         seg["rtfx"] = round(audio_s / max(gen_s, 1e-6), 2)
@@ -564,7 +625,7 @@ def _synthesize_with_omnivoice(job: dict) -> None:
         seg["sample_rate"] = target_sr
         seg["audio_url"] = f"/api/jobs/{job['id']}/segments/{seg['index']}.wav"
         job["synth_wall_s"] = round(synth_wall_sum, 3)
-        job["stage_label"] = f"Sintetizando ({seg['rtfx']:.2f}x tempo real · {target_sr} Hz)"
+        job["stage_label"] = f"Síntese ({done_now}/{n_segments} trechos com áudio · {seg['rtfx']:.2f}x RT)"
         _save_manifest(job)
 
     done_segs = [s for s in job["segments"] if s["status"] == "done"]
@@ -586,21 +647,20 @@ def _synthesize_with_omnivoice(job: dict) -> None:
         job["breaths_added"] = job.get("breaths_added", 0) + master_breaths
     _save_manifest(job)
 
-    master_final = jdir / "master_target_sr.wav"
     if job.get("use_sr", True) and len(done_segs) > 0:
         _set_stage(job, "super_resolving", "Super-resolução neural MossFormer2 SR (restaurando frequências acima de 12 kHz)...")
         fluid_runtime.unload_models(["omnivoice"])
         sr48 = jdir / "master_sr48.wav"
         job["sr_s"] = round(fluid_runtime.super_resolve_48k(master_native, sr48), 2)
         job["sr_applied"] = True
-        resample_wav_file(sr48, target_sr, master_final)
+        sr_arr, sr_rate = sf.read(str(sr48), dtype="float32")
+        final_arr = resample_mastered(sr_arr, sr_rate, target_sr)
     else:
-        resample_wav_file(master_native, target_sr, master_final)
+        master_arr_read, native_rate = sf.read(str(master_native), dtype="float32")
+        final_arr = resample_mastered(master_arr_read, native_rate, target_sr)
 
-    with wave.open(str(master_final), "rb") as w:
-        job["final_sample_rate"] = w.getframerate()
-    (jdir / "audiobook.wav").unlink(missing_ok=True)
-    master_final.replace(jdir / "audiobook.wav")
+    sf.write(str(jdir / "audiobook.wav"), final_arr, target_sr, subtype="PCM_16")
+    job["final_sample_rate"] = target_sr
     job["audio_url"] = f"/api/jobs/{job['id']}/download"
     job["status"] = "partial" if job.get("cancel_requested") else "completed"
     job["stage"] = "done"
@@ -621,11 +681,11 @@ def _finalize_job(job: dict, jdir: Path, partial: bool = False) -> None:
         target_sr = int(job.get("sample_rate") or 44100)
         with wave.open(str(merged), "rb") as w:
             native_sr = w.getframerate()
-        if native_sr != target_sr:
-            resample_wav_file(merged, target_sr, jdir / "audiobook.wav")
-            merged.unlink(missing_ok=True)
-        else:
-            merged.replace(jdir / "audiobook.wav")
+        import soundfile as _sf
+        _arr, _ = _sf.read(str(merged), dtype="float32")
+        _final_arr = resample_mastered(_arr, native_sr, target_sr)
+        _sf.write(str(jdir / "audiobook.wav"), _final_arr, target_sr, subtype="PCM_16")
+        merged.unlink(missing_ok=True)
         job["final_sample_rate"] = target_sr
         job["audio_url"] = f"/api/jobs/{job['id']}/download"
     job["status"] = "partial" if (partial or job.get("cancel_requested")) else "completed"
@@ -669,12 +729,14 @@ def _run_job(job_id: str) -> None:
             _synthesize_with_magpie(job)
     finally:
         # By default never leave models hogging VRAM after a job finishes.
-        if os.environ.get("OPENAUDIOBOOK_KEEP_WARM") != "1":
+        if os.environ.get("OPENAUDIOBOOK_KEEP_WARM") != "1" and not job.get("keep_warm"):
             try:
                 if job["engine"] == "magpie":
                     runtime.stop()
+                    nmt_runtime.stop()
                 else:
                     fluid_runtime.unload_models(None)
+                    nmt_runtime.stop()
             except Exception:
                 pass
 
@@ -702,9 +764,44 @@ def is_any_job_running() -> bool:
 
 def free_vram_now() -> None:
     if is_any_job_running():
-        raise RuntimeError("Existe um job em execução agora. Cancele-o ou aguarde terminar antes de liberar VRAM.")
+        raise RuntimeError("Existe um job em execução agora. Cancele-o ou use 'Parar tudo e liberar GPU' para forçar.")
+    nmt_runtime.stop()
     runtime.stop()
     fluid_runtime.stop()
+
+
+def cancel_all_jobs() -> int:
+    count = 0
+    with _lock:
+        ids = [jid for jid, j in _jobs.items() if j.get("status") in ("running", "queued")]
+    for jid in ids:
+        if request_cancel(jid):
+            count += 1
+    return count
+
+
+def stop_all_and_free() -> dict:
+    t_start = time.perf_counter()
+    cancelled = cancel_all_jobs()
+    # Immediate process-tree termination (never waits on model locks or HTTP timeouts)
+    kill_all_active_children()
+    try:
+        fluid_runtime.stop(force=True)
+    except Exception:
+        pass
+    try:
+        nmt_runtime.stop()
+    except Exception:
+        pass
+    try:
+        runtime.stop()
+    except Exception:
+        pass
+    with _lock:
+        for j in _jobs.values():
+            if j.get("status") == "running" and j.get("cancel_requested"):
+                _mark_cancelled(j)
+    return {"ok": True, "cancelled_jobs": cancelled, "elapsed_s": round(time.perf_counter() - t_start, 2)}
 
 
 def start_idle_watchdog() -> None:
